@@ -1,5 +1,4 @@
-# Copy to the PUBLIC repo as .github/workflows/public-boundary-and-patches.yml
-name: boundary-and-patches
+﻿name: boundary-and-patches
 
 on:
   pull_request:

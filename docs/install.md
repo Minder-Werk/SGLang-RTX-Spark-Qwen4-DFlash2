@@ -42,7 +42,7 @@ Weights are **not** shipped. Download them yourself ([manifest/models.md](../man
 
 - Default WSL swap is often too small → OOM while mapping the big shard.
 - Building or JITing with too many parallel jobs can wedge WSL swap; if compiles die, lower parallelism (e.g. `MAX_JOBS=2`).
-- Do not point the demo at a private research host port; compose defaults to `127.0.0.1:30000`.
+- Compose binds the API to `127.0.0.1:30000` by default (localhost only).
 
 ## Build & run (both paths)
 
@@ -64,8 +64,6 @@ See [Dockerfile](../Dockerfile) / [docker-compose.yml](../docker-compose.yml). I
 2. Create a Python 3.12 venv; `pip install -r manifest/sglang-env.lock.txt` (skip the lock’s editable `sglang` VCS line if you install from the local clone).
 3. `pip install -e <sglang>/python` from the **clean** base, then `bash scripts/apply-patches.sh <sglang>`.
 4. Serve with flags from [profiles/spark-qwen4.env.example](../profiles/spark-qwen4.env.example).
-
-Exact private-host promote/rollback tooling is intentionally **not** in this public tree.
 
 ## Verify you’re on the right architecture
 

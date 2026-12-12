@@ -1,33 +1,29 @@
-# Manifest — public repository layout
+# Repository layout
 
-Canonical layout for this repository root. Additions should stay general, reproducible, and free of host-specific or internal-only material.
+Canonical layout for this repository. Keep additions reproducible and free of host-specific or secret material.
 
-## Include
+## Paths
 
 | Path | Notes |
 |---|---|
-| `LICENSE` | AGPL-3.0-only |
-| `NOTICE` | Upstream Apache vs packaging AGPL layering |
-| `README.md` | Public surface |
-| `CONTRIBUTING.md` | How to contribute |
-| `INVENTORY.md` | Included / not included |
-| `MANIFEST.md` | This layout |
-| `docs/install.md` | Native Linux ARM64 + WinARM64/WSL2 install paths |
-| `docs/public-release-checklist.md` | Release hygiene |
-| `docs/sync-model.md` | High-level contribution / maintainer sync overview |
-| `scripts/check-boundary.sh` | Fail on forbidden content patterns / weight files |
-| `scripts/apply-patches.sh` | Used by Dockerfile |
-| `scripts/allowlist.txt` | Machine-readable publish paths |
-| `github-workflows/public-boundary-and-patches.yml` | Template for public CI |
-| `.github/workflows/` | Installed CI (if present) |
-| `.coderabbit.yaml` | OSS reviews |
-| `.dockerignore` | Keep weights out of build context |
-| `Dockerfile` / `docker-compose.yml` | Image recipe + local compose |
+| `LICENSE` / `NOTICE` | AGPL-3.0-only packaging; upstream attribution |
+| `README.md` / `CONTRIBUTING.md` | Project overview and contribution guide |
+| `INVENTORY.md` / `MANIFEST.md` | Scope and layout |
+| `docs/install.md` | Native Linux ARM64 + WinARM64/WSL2 install |
+| `docs/public-release-checklist.md` | Maintainer release hygiene |
+| `docs/sync-model.md` | Contribution flow overview |
+| `scripts/check-boundary.sh` | Reject weight blobs and forbidden fingerprints |
+| `scripts/apply-patches.sh` | Used by the Dockerfile |
+| `scripts/allowlist.txt` | Machine-readable publish path list |
+| `.github/workflows/boundary-and-patches.yml` | PR / push CI |
+| `.coderabbit.yaml` | CodeRabbit Free OSS config |
+| `.dockerignore` | Keep weights out of the build context |
+| `Dockerfile` / `docker-compose.yml` | Image recipe + local Compose |
 | `patches/` | Production series only |
 | `manifest/` | Lock, BASE pin, model ID/digest docs |
 | `profiles/*.env.example` | Placeholder paths only |
 
-## Exclude
+## Do not add
 
 ```text
 **/*.safetensors
@@ -38,11 +34,9 @@ Canonical layout for this repository root. Additions should stay general, reprod
 **/rollback-*/
 **/experimental/**
 **/*secret*
-live-site operator scripts
-host-specific profiles with absolute paths
 ```
 
-## Layout
+## Tree
 
 ```text
 LICENSE
@@ -55,10 +49,10 @@ MANIFEST.md
 .dockerignore
 Dockerfile
 docker-compose.yml
+.github/workflows/
 docs/
 manifest/
 patches/
 profiles/
 scripts/
-github-workflows/   # templates; install public CI into .github/workflows/
 ```

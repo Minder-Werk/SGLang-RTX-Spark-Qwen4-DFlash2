@@ -1,14 +1,10 @@
-# CodeRabbit — public OSS demo (public OSS demo repo)
-# Free OSS reviews only run on this public repo. Assertive profile + path guidance
-# maximize signal on packaging, patches, install docs, and Docker/compose.
-
-language: en-US
+# CodeRabbit Free OSS config for this packaging repository.`r`n# Assertive profile + path guidance for patches, Docker, lock, and install docs.`r`n`r`nlanguage: en-US
 early_access: true
 enable_free_tier: true
 tone_instructions: >-
   Be direct and concrete. Prefer actionable findings over praise. Call out
   reproducibility breaks (pin drift, host/CUDA mismatch, missing SHA), license
-  boundary mistakes, and accidental private/evidence leakage. Keep nits short.
+  boundary mistakes, and accidental leakage of secrets, evidence dumps, or weight blobs. Keep nits short.
 
 reviews:
   profile: assertive
@@ -18,7 +14,7 @@ reviews:
     Summarize for maintainers and external contributors: (1) what changed in
     packaging/patches/docs/Docker, (2) reproducibility or install-path impact
     (native Linux ARM64 vs WinARM64+WSL2), (3) license/NOTICE risk, (4) anything
-    that could leak private evidence, credentials, or model weights. Use short
+    that could leak credentials, evidence dumps, or model weights. Use short
     bullets; call out blockers first.
   high_level_summary_placeholder: "@coderabbitai summary"
   high_level_summary_in_walkthrough: true

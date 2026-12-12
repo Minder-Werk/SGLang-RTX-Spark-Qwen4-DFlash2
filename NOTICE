@@ -4,7 +4,7 @@
 This repository packages a reproducible SGLang bring-up demo for NVIDIA RTX Spark
 (Blackwell SM 12.1). Licensing is layered:
 
-1. Packaging, documentation, Docker/compose recipes, profiles, sync scripts,
+1. Packaging, documentation, Docker/compose recipes, profiles, scripts,
    workflows, and other original files in this repository are licensed under the
    GNU Affero General Public License v3.0 only (AGPL-3.0-only). See LICENSE.
 

@@ -1,32 +1,32 @@
-# Inventory — what this repository includes
+# Scope
 
-Public-facing inventory for reviewers and contributors. Everything here is general: packaging, pins, and docs for a reproducible SGLang demo. No live-site operators, host evidence, or internal control-plane material.
+What this repository is intended to ship, and what belongs elsewhere.
 
-## Included
+## In scope
 
-| Asset | Why it is OK |
+| Asset | Notes |
 |---|---|
-| Production patches (`0001`, `0002`, `series`) | Upstream PR diffs / ports; no secrets |
-| `manifest/sglang-env.lock.txt` | Public package pins from PyPI (aarch64 / CUDA 13.0 oriented) |
-| Model **IDs, revisions, SHA-256 table** | Integrity without shipping weights |
-| Example serve profile (placeholders) | Documents flags, not a host layout |
-| Dockerfile / compose skeleton | Build recipe only — does not `COPY` weights |
-| AGPL-3.0-only LICENSE + NOTICE + README | Packaging license; upstream stays under its own terms via NOTICE |
-| `.coderabbit.yaml` + public CI | Free OSS review and boundary checks |
+| Production patches (`0001`, `0002`, `series`) | Upstream PR diffs / ports for the pinned SGLang base |
+| `manifest/sglang-env.lock.txt` | Public PyPI pins (aarch64 / CUDA 13.0 oriented) |
+| Model IDs, revisions, SHA-256 table | Integrity for operator downloads — not the weights themselves |
+| Example serve profile | Flags and placeholder paths only |
+| Dockerfile / Compose | Recipe-only image; no weight `COPY` |
+| LICENSE / NOTICE / docs | AGPL packaging + upstream attribution |
+| `.coderabbit.yaml` + CI | Free OSS review and boundary / patch checks |
 
-## Not included (and must not be added)
+## Out of scope
 
-| Category | Reason |
+| Category | Why |
 |---|---|
-| Model **weights** / draft checkpoints | License + size; never in Git or image layers |
-| Host evidence, logs, GPU samples, integrity dumps | Site-specific; not reproducible packaging |
-| Live promote / rollback / maintenance operators | Compete with production; out of scope |
+| Model weights / draft checkpoints | License, size, and operator choice of checkpoint |
+| Host logs, GPU samples, site-specific evidence | Not reproducible packaging |
+| Live-service promote / rollback / maintenance scripts | Deployment ops, not a demo recipe |
 | Experimental / A/B-only patch series | Not the production demo surface |
-| Secrets, tokens, private prompts, internal control-plane config | Out of scope |
-| Internal research notes, dated ops timelines, private tickets | Out of scope |
+| Secrets, tokens, private prompts | Must never be committed |
+| Internal research notes or private tickets | Not part of the public packaging surface |
 
-## Explicit non-goals
+## Non-goals
 
-- Do not publish weight blobs or secret-bearing files.
-- Do not document private host layouts, usernames, or live service ports.
-- Do not turn this repo into a mirror of an internal research tree.
+- Do not commit weight blobs or secret-bearing files.
+- Do not document host-specific layouts, usernames, or live service endpoints.
+- Do not expand this repo into a general research dump — keep it a reproducible packaging surface.

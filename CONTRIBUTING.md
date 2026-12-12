@@ -1,48 +1,46 @@
 # Contributing
 
-This repository is the **public contribution front-door** for the shareable SGLang RTX Spark / SM12.1 Qwen4 demo surface.
+Thanks for helping improve this SGLang RTX Spark / SM 12.1 Qwen4 packaging surface.
 
 ## How to contribute
 
-1. Open a PR **here**.
-2. CodeRabbit + CI run (boundary check, patch `git apply --check`).
-3. After merge to `main`, maintainers may mirror the change into internal packaging as needed (see [docs/sync-model.md](docs/sync-model.md)).
+1. Open a pull request against `main`.
+2. CI runs a boundary check and `git apply --check` for `patches/series`.
+3. CodeRabbit reviews the PR when the GitHub App is installed on this repository.
 
-You do **not** need access to any internal research repository.
+You only need access to this public repository.
 
-## What to change here
+## Welcome changes
 
 | Welcome | Out of scope |
 |---|---|
-| Dockerfile / compose / docs for the demo | Model weights, host evidence, live-site operators |
+| Dockerfile, Compose, install docs | Model weights, host evidence dumps |
 | Production patch series (`patches/series`) | Experimental / A/B-only patches |
-| Lock pins, model ID/digest docs | Secrets, private prompts, live service ports |
-| CodeRabbit / public CI templates | Internal repo paths, hostnames, or control-plane config |
+| Lock pins and model ID / digest docs | Secrets, credentials, live-service endpoints |
+| CI and CodeRabbit config improvements | Host-specific absolute paths |
 
-## Local checks before PR
+## Local checks
 
 ```bash
 bash scripts/check-boundary.sh .
-# optional: clone sglang @ commit in manifest/BASE.md and
-#   git apply --check patches/<each from series>
+# optional: clone sglang @ commit in manifest/BASE.md, then
+#   git apply --check patches/<each entry from series>
 ```
 
-## CodeRabbit (public Free OSS)
+## CodeRabbit
 
-Reviews run automatically on PRs (including drafts). Config lives in [`.coderabbit.yaml`](.coderabbit.yaml) (assertive profile, path guidance, pre-merge checks).
+When the app is installed, reviews run on PRs (including drafts). Config: [`.coderabbit.yaml`](.coderabbit.yaml).
 
-Useful mentions on a PR:
-
-| Command | Effect |
+| Mention | Effect |
 |---|---|
 | `@coderabbitai review` | Full review now |
 | `@coderabbitai summary` | Refresh high-level summary |
-| `@coderabbitai resolve` | Resolve addressed review threads |
+| `@coderabbitai resolve` | Resolve addressed threads |
 | `@coderabbitai fix comments` | Propose fixes for open comments |
 | `@coderabbitai pause` / `resume` | Pause or resume auto-review |
 
-Skip noise with title keywords `[skip review]` or `[cr skip]` when intentional. Do not commit weights, evidence dumps, or secrets — custom pre-merge checks treat those as errors.
+Skip intentional noise with title keywords `[skip review]` or `[cr skip]`. Do not commit weights or secrets.
 
 ## License
 
-Contributions are accepted under **AGPL-3.0-only** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). Upstream SGLang code remains under its own license.
+Contributions are accepted under **AGPL-3.0-only** ([LICENSE](LICENSE), [NOTICE](NOTICE)). Upstream SGLang remains under its own license.

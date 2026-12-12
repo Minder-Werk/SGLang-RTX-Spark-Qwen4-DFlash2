@@ -1,6 +1,6 @@
-# Release hygiene checklist
+# Release checklist
 
-Use this before tagging a release, publishing a container recipe update, or advertising a new demo revision. Keep every published path generic: no hostnames, usernames, internal tickets, private repo names, or live-site operations.
+Use this before tagging a release, publishing a container recipe update, or advertising a new demo revision. Keep published content reproducible and free of host-specific or secret material.
 
 ## A. Content boundary
 

@@ -21,4 +21,4 @@ Base: `sgl-project/sglang` commit `a790f5cd1cd386e7e5297197d3b1366f32b56762`
 
 ## Not included
 
-Experimental Marlin MoE / local env-gate patches are **out of scope** for this public demo series.
+Experimental or A/B-only patches are **out of scope** for this series.

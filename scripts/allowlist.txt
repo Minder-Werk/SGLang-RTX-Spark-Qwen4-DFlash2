@@ -1,6 +1,6 @@
 # Paths relative to this package root (also the public repo root).
 # One path per line. Directories end with /. Comments start with #.
-# Maintainer-only sync scripts/workflows are intentionally omitted from this list.
+# Maintainer-only sync scripts/workflows are intentionally omitted.
 LICENSE
 NOTICE
 README.md
@@ -11,6 +11,7 @@ MANIFEST.md
 .dockerignore
 Dockerfile
 docker-compose.yml
+.github/workflows/boundary-and-patches.yml
 docs/install.md
 docs/public-release-checklist.md
 docs/sync-model.md
@@ -20,5 +21,3 @@ profiles/
 scripts/allowlist.txt
 scripts/apply-patches.sh
 scripts/check-boundary.sh
-github-workflows/public-boundary-and-patches.yml
-github-workflows/README.md
