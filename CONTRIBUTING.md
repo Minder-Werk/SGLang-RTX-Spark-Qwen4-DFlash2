@@ -29,17 +29,21 @@ bash scripts/check-boundary.sh .
 
 ## CodeRabbit
 
-When the app is installed, reviews run on PRs (including drafts). Config: [`.coderabbit.yaml`](.coderabbit.yaml).
+When the app is installed, reviews run automatically on PRs (including drafts). Config: [`.coderabbit.yaml`](.coderabbit.yaml) (assertive profile, path standards, pre-merge gates, finishing touches).
 
 | Mention | Effect |
 |---|---|
 | `@coderabbitai review` | Full review now |
 | `@coderabbitai summary` | Refresh high-level summary |
 | `@coderabbitai resolve` | Resolve addressed threads |
-| `@coderabbitai fix comments` | Propose fixes for open comments |
+| `@coderabbitai fix comments` | Apply fixes for open review comments |
+| `@coderabbitai fix-ci` | Attempt to fix failing CI attributed to the PR |
+| `@coderabbitai run harden-boundary` | Custom recipe: scrub host/secret leakage |
+| `@coderabbitai run sync-patch-series` | Custom recipe: keep `patches/series` coherent |
+| `@coderabbitai run pin-docs` | Custom recipe: align pin docs after lock/Docker changes |
 | `@coderabbitai pause` / `resume` | Pause or resume auto-review |
 
-Skip intentional noise with title keywords `[skip review]` or `[cr skip]`. Do not commit weights or secrets.
+Pre-merge gates fail on weight blobs and secret/host leakage; vague PR titles are rejected. Skip intentional noise with title keywords `[skip review]` or `[cr skip]`. Do not commit weights or secrets.
 
 ## License
 
