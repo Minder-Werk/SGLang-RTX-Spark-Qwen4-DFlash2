@@ -40,6 +40,8 @@ docker compose up                          # 127.0.0.1:30000 by default
 
 The image clones `sgl-project/sglang` at the pinned base, installs `manifest/sglang-env.lock.txt`, editable-installs from the clean base (keeps `0.0.0.dev1+ga790f5cd1`), then applies `patches/series`. Download weights using [manifest/models.md](manifest/models.md).
 
+> **Before `docker compose up`:** download the weights listed in [manifest/models.md](manifest/models.md) into the directory pointed at by `MODEL_HOST_DIR` — the container runs fully offline and will fail to start without them. The first `docker compose build` clones the pinned SGLang tree and installs the full pip lock, so expect it to take a while on first run.
+
 ## Patch series
 
 | Patch | Upstream | Purpose |
