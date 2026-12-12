@@ -1,28 +1,31 @@
-# CodeRabbit Free OSS config for this packaging repository.`r`n# Assertive profile + path guidance for patches, Docker, lock, and install docs.`r`n`r`nlanguage: en-US
+# CodeRabbit Free OSS — maximize reviews, gates, and finishing touches
+# for this public SGLang RTX Spark packaging repository.
+# Public OSS gets Team-level review features; config source = default branch.
+
+language: en-US
 early_access: true
 enable_free_tier: true
 tone_instructions: >-
   Be direct and concrete. Prefer actionable findings over praise. Call out
   reproducibility breaks (pin drift, host/CUDA mismatch, missing SHA), license
-  boundary mistakes, and accidental leakage of secrets, evidence dumps, or weight blobs. Keep nits short.
+  boundary mistakes, and leakage of secrets, evidence dumps, or weight blobs.
+  Keep nits short.
 
 reviews:
   profile: assertive
-  request_changes_workflow: false
+  request_changes_workflow: true
   high_level_summary: true
   high_level_summary_instructions: >-
-    Summarize for maintainers and external contributors: (1) what changed in
-    packaging/patches/docs/Docker, (2) reproducibility or install-path impact
-    (native Linux ARM64 vs WinARM64+WSL2), (3) license/NOTICE risk, (4) anything
-    that could leak credentials, evidence dumps, or model weights. Use short
-    bullets; call out blockers first.
+    Summarize for maintainers and contributors: (1) packaging/patches/docs/Docker
+    impact, (2) install-path impact (native Linux ARM64 vs WinARM64+WSL2),
+    (3) license/NOTICE risk, (4) secrets / evidence / weight-blob risk.
+    Short bullets; blockers first.
   high_level_summary_placeholder: "@coderabbitai summary"
   high_level_summary_in_walkthrough: true
   auto_title_placeholder: "@coderabbitai"
   auto_title_instructions: >-
-    Prefer conventional, scoped titles: docs|, patch|, docker|, manifest|,
-    chore|. Keep under ~72 chars; name the component (patches, lock, compose,
-    install path) when clear.
+    Prefer conventional scoped titles: docs|, patch|, docker|, manifest|,
+    chore|. Under ~72 chars; name the component when clear.
   review_status: true
   review_info: true
   review_details: true
@@ -37,22 +40,22 @@ reviews:
   related_issues: true
   related_prs: true
   suggested_labels: true
-  auto_apply_labels: false
+  auto_apply_labels: true
   labeling_instructions:
     - label: docs
-      instructions: Docs-only or CONTRIBUTING/sync/install/checklist changes.
+      instructions: Docs-only or CONTRIBUTING / install / checklist changes.
     - label: patches
-      instructions: Changes under patches/ or series that alter upstream SGLang/FA behavior.
+      instructions: Changes under patches/ or series that alter SGLang/FA behavior.
     - label: docker
       instructions: Dockerfile, docker-compose, .dockerignore, or image recipe changes.
     - label: manifest
       instructions: Lockfile, models.md hashes, or pinned revision changes.
     - label: install
-      instructions: Host prerequisites, WSL2/native Linux ARM64 install path changes.
+      instructions: Host prerequisites or WSL2 / native Linux ARM64 install path changes.
     - label: security
       instructions: Secrets, credentials, PII, unsafe shell, or supply-chain risk.
     - label: license
-      instructions: LICENSE, NOTICE, or attribution/boundary wording changes.
+      instructions: LICENSE, NOTICE, or attribution / boundary wording changes.
   mutually_exclusive_groups:
     risk:
       - critical
@@ -80,60 +83,50 @@ reviews:
   path_instructions:
     - path: "patches/**"
       instructions: >-
-        Treat as production patch series on pinned sgl-project/sglang. Flag
-        hunks that change unrelated files, drop context needed for clean apply,
-        or drift from documented upstream PRs. Prefer minimal, reviewable diffs.
-        Call out SM12.1 / FA4 / Qwen4 tool-call regressions. Never suggest
-        bundling model weights.
+        Production patch series on pinned sgl-project/sglang. Flag unrelated hunks,
+        lost apply context, upstream PR drift, and SM12.1 / FA4 / Qwen4 regressions.
+        Never suggest bundling model weights.
     - path: "patches/series"
       instructions: >-
-        Order matters. Flag renames without series updates, duplicate entries,
-        or patches listed but missing from the tree.
+        Order matters. Flag renames without series updates, duplicates, or listed
+        patches missing from the tree.
     - path: "manifest/**"
       instructions: >-
-        Pins must stay coherent: CUDA 13.0 / torch 2.14.1+cu130 alignment,
-        HF repo IDs + revisions + SHA-256 for weights (weights themselves must
-        stay out of git). Flag lock churn without rationale and incomplete hash
-        rows in models.md.
+        Keep CUDA 13.0 / torch 2.14.1+cu130 coherent. Require HF repo IDs, revisions,
+        and SHA-256 rows. Weights stay out of git. Flag unexplained lock churn.
     - path: "Dockerfile"
       instructions: >-
-        Recipe-only image: clone pinned base, apply patches, install lock. Flag
-        model downloads, unpinned bases, secret bake-in, root-owned writable
-        secrets, or steps that break aarch64 / SM12.1 assumptions. Prefer
-        hadolint-clean patterns.
+        Recipe-only: pinned base, patches, lock. Flag model downloads, unpinned bases,
+        secret bake-in, or aarch64 / SM12.1 breaks. Prefer hadolint-clean patterns.
     - path: "docker-compose.yml"
       instructions: >-
-        Keep default bind to localhost. Flag exposing GPU serve ports publicly,
-        embedding credentials, or pulling weights in compose. Paths to models
-        should remain host-provided env vars.
+        Keep default bind on localhost. Flag public port exposure, credentials in
+        compose, or weight pulls. Model paths stay host-provided env vars.
     - path: "docs/**"
       instructions: >-
-        Dual install paths (native Linux ARM64 and WinARM64+WSL2) must stay
-        accurate and non-conflicting. Flag instructions that require an
-        internal control-plane, live-site operators, or evidence folders. Prefer
-        copy-pasteable commands with explicit CUDA/toolkit warnings.
+        Keep native Linux ARM64 and WinARM64+WSL2 paths accurate and non-conflicting.
+        Flag host-specific usernames, live-service endpoints, or secret material.
+        Prefer copy-pasteable commands with CUDA/toolkit warnings.
     - path: "profiles/**"
       instructions: >-
         Examples only — placeholder paths, no real host secrets. Flag flags that
-        contradict documented Spark/Qwen4/DFlash2 defaults.
+        contradict documented Spark / Qwen4 / DFlash2 defaults.
     - path: "scripts/**"
       instructions: >-
-        Scripts must be idempotent where claimed, safe on both Linux ARM64 and
-        WSL2, and must not upload secrets or evidence. Prefer shellcheck-clean
-        patterns; quote paths; fail fast on missing pins.
+        Prefer shellcheck-clean scripts; quote paths; fail fast on missing pins.
+        Do not upload secrets or evidence.
     - path: "{LICENSE,NOTICE,CONTRIBUTING.md,README.md,INVENTORY.md,MANIFEST.md}"
       instructions: >-
-        AGPL-3.0-only covers original packaging here; upstream SGLang stays
-        under its own license (typically Apache-2.0) via NOTICE. Flag wording
-        that claims Apache for this repo's packaging, drops attribution, or
-        implies weights/private ops are included.
+        AGPL-3.0-only covers packaging here; upstream SGLang stays under its own
+        license via NOTICE. Flag wording that claims Apache for this packaging,
+        drops attribution, or implies weights ship in-repo.
     - path: ".github/workflows/**"
       instructions: >-
-        Keep CI lean for public demo. Flag secrets in logs, overly broad
-        permissions, unpinned actions, or jobs that download large weights.
+        Keep CI lean. Flag secrets in logs, overly broad permissions, unpinned
+        actions, or jobs that download large weights.
     - path: "**/*.{sh,bash,ps1}"
       instructions: >-
-        Quote variables, avoid eval on untrusted input, and do not echo tokens.
+        Quote variables; avoid eval on untrusted input; do not echo tokens.
         Call out Windows/WSL path pitfalls (CRLF, drive letters, nvidia-smi).
   abort_on_close: true
   disable_cache: false
@@ -164,12 +157,32 @@ reviews:
       enabled: true
     resolve_merge_conflict:
       enabled: true
+    custom:
+      - name: harden-boundary
+        enabled: true
+        instructions: >-
+          Scan the PR diff for host fingerprints, absolute private paths, secret
+          material, or weight binaries. If found, remove or rewrite to generic
+          packaging language and ensure scripts/check-boundary.sh would still pass.
+      - name: sync-patch-series
+        enabled: true
+        instructions: >-
+          If patches/ changed, ensure patches/series lists every patch file exactly
+          once in apply order, and that apply --check guidance in docs stays accurate.
+      - name: pin-docs
+        enabled: true
+        instructions: >-
+          If Dockerfile, compose, lock, or BASE.md changed, update README/install
+          notes so the pinned SGLang SHA and CUDA 13.0 / torch 2.14.1+cu130 story
+          stay consistent. Do not invent new pins.
   pre_merge_checks:
+    override_requested_reviewers_only: false
     title:
-      mode: warning
+      mode: error
       requirements: >-
-        Title should name the area (docs, patch, docker, manifest, install) and
-        the intent; avoid vague titles like 'update' or 'fix'.
+        Title must name the area (docs, patch, docker, manifest, install, chore,
+        security, or license) and the intent. Reject vague titles like "update",
+        "fix", or "wip" without a specific subject.
     description:
       mode: warning
     issue_assessment:
@@ -178,30 +191,35 @@ reviews:
       - name: no-weights-in-tree
         mode: error
         instructions: >-
-          Fail if the PR adds model weight binaries (safetensors, gguf, pt,
-          pth, bin checkpoints) or commits multi-gigabyte artifacts. Manifest
-          hash/metadata rows are fine; blobs are not.
+          Fail if the PR adds model weight binaries (safetensors, gguf, pt, pth,
+          bin checkpoints) or multi-gigabyte artifacts. Manifest hash/metadata
+          rows are fine; blobs are not.
         uses_linked_issues: false
-      - name: no-private-leakage
+      - name: no-secrets-or-host-leakage
         mode: error
         instructions: >-
-          Fail if the PR introduces evidence dumps, live-site promote/rollback
-          ops, internal control-plane config, credentials, tokens, or
-          research notes that do not belong in a public packaging repo.
+          Fail if the PR introduces secrets, tokens, credentials, evidence dumps,
+          research notes, live-service operator scripts, or host-specific absolute
+          paths / usernames that do not belong in a public packaging repo.
         uses_linked_issues: false
       - name: pin-coherence
         mode: warning
         instructions: >-
-          When Dockerfile, compose, lock, or patches change, require the PR
-          description to state the pinned SGLang base SHA and whether
-          CUDA/torch pins remain 13.0 / 2.14.1+cu130-aligned (or justify drift).
+          When Dockerfile, compose, lock, BASE.md, or patches change, the PR
+          description should state the pinned SGLang base SHA and whether
+          CUDA/torch remain 13.0 / 2.14.1+cu130-aligned (or justify drift).
         uses_linked_issues: false
       - name: license-boundary
         mode: warning
         instructions: >-
-          LICENSE/NOTICE/README changes must keep AGPL-3.0-only for packaging
-          and preserve upstream attribution; do not relicense upstream SGLang
-          or claim weights are shipped.
+          LICENSE/NOTICE/README changes must keep AGPL-3.0-only for packaging and
+          preserve upstream attribution; do not claim weights are shipped.
+        uses_linked_issues: false
+      - name: dual-install-docs
+        mode: warning
+        instructions: >-
+          If docs/install.md or README install sections change, both native Linux
+          ARM64 and WinARM64+WSL2 paths must remain present and non-contradictory.
         uses_linked_issues: false
   tools:
     shellcheck:
@@ -281,14 +299,14 @@ knowledge_base:
   code_guidelines:
     enabled: true
     filePatterns:
-      - "**/AGENTS.md"
-      - "**/CLAUDE.md"
-      - "**/.cursor/rules/**"
       - "CONTRIBUTING.md"
-      - "docs/**/*.md"
       - "INVENTORY.md"
       - "MANIFEST.md"
       - "NOTICE"
+      - "docs/**/*.md"
+      - "**/AGENTS.md"
+      - "**/CLAUDE.md"
+      - "**/.cursor/rules/**"
   learnings:
     scope: local
     approval_delay: 0
@@ -305,9 +323,9 @@ code_generation:
   unit_tests:
     path_instructions:
       - path: "scripts/**"
-        instructions: Prefer smoke tests that validate script argument parsing and dry-run paths without downloading weights.
+        instructions: Prefer smoke tests for argument parsing and dry-run paths without downloading weights.
       - path: "patches/**"
-        instructions: Prefer apply/check tests (patch --dry-run / series integrity) over runtime GPU tests.
+        instructions: Prefer series integrity / git apply --check style validation over GPU runtime tests.
 
 issue_enrichment:
   auto_enrich:
@@ -323,11 +341,11 @@ issue_enrichment:
         - docker
         - "!wip"
   labeling:
-    auto_apply_labels: false
+    auto_apply_labels: true
     labeling_instructions:
       - label: bug
         instructions: Something is broken in install, patch apply, compose, or docs accuracy.
       - label: enhancement
-        instructions: New capability that stays within the public allowlist.
+        instructions: New capability that stays within the public packaging scope.
       - label: good first issue
         instructions: Small docs or example-profile fix suitable for new contributors.
