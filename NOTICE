@@ -1,0 +1,25 @@
+﻿NOTICE
+======
+
+This repository packages a reproducible SGLang bring-up demo for NVIDIA RTX Spark
+(Blackwell SM 12.1). Licensing is layered:
+
+1. Packaging, documentation, Docker/compose recipes, profiles, sync scripts,
+   workflows, and other original files in this repository are licensed under the
+   GNU Affero General Public License v3.0 only (AGPL-3.0-only). See LICENSE.
+
+2. Upstream SGLang source (sgl-project/sglang) and third-party dependencies remain
+   under their own licenses (SGLang is typically Apache-2.0). Applying the patch
+   series does not relicense those upstream files.
+
+3. Patch files under patches/ carry changes intended for contribution upstream.
+   Copyright in upstream code remains with the respective upstream authors; the
+   patch series is provided for reproducibility and contribution. When upstream
+   merges equivalent changes, prefer the upstream tree.
+
+4. Model weights and third-party custom code referenced in manifest/models.md are
+   NOT redistributed here. Operators must comply with Hugging Face / model-card
+   terms separately.
+
+Copyright (c) 2026 Minder Werk. AGPL-3.0-only applies to original packaging unless
+a file states otherwise.

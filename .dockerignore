@@ -1,0 +1,10 @@
+# Keep build context small and weight-free
+**/.git
+**/evidence
+**/research
+**/*.safetensors
+**/.env
+**/__pycache__
+**/*.pyc
+**/rollback-*
+**/node_modules

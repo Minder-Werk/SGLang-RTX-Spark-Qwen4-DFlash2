@@ -1,0 +1,1523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SGLang demo packaging <noreply@invalid>
+Date: Sat, 12 Dec 2026 17:40:54 +0100
+Subject: [PATCH 1/2] Qwen4 streaming tool-call arguments (sglang#55449)
+
+Verbatim sgl-project/sglang#55449 at head 979897ea347eb249681275d82fa20b3a5071e904
+(base branch `qwen4`, stacked on #55182; applies cleanly to a790f5cd).
+The +/- lines are identical to `gh pr diff 55449` fetched 2026-12-12.
+---
+ .../entrypoints/openai/responses_adapters.py  |  53 ++-
+ .../srt/entrypoints/openai/serving_chat.py    |  34 +-
+ .../entrypoints/openai/serving_responses.py   |  44 +-
+ .../srt/function_call/qwen4_detector.py       | 415 ++++++++++++++++--
+ .../openai/test_responses_custom_tools.py     |  21 +
+ .../entrypoints/openai/test_serving_chat.py   |  87 +++-
+ .../openai/test_serving_responses_stream.py   | 124 ++++++
+ .../unit/function_call/test_qwen4_detector.py | 314 ++++++++++++-
+ 8 files changed, 1005 insertions(+), 87 deletions(-)
+
+diff --git a/python/sglang/srt/entrypoints/openai/responses_adapters.py b/python/sglang/srt/entrypoints/openai/responses_adapters.py
+index 829243d17eccca8fd52b1f98ab1e089a55a459e3..a2605820fd4c5e8ca9a1bc9570a894e5cddaab6d 100644
+--- a/python/sglang/srt/entrypoints/openai/responses_adapters.py
++++ b/python/sglang/srt/entrypoints/openai/responses_adapters.py
+@@ -155,22 +155,13 @@ def _unicode_escape(buffer: str, i: int) -> Optional[Tuple[str, int]]:
+     return chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)), i + 12
+ 
+ 
+-def decode_custom_tool_input_prefix(buffer: str) -> str:
+-    """Longest fully decodable prefix of the payload in a partial argument buffer.
+-
+-    Streaming tool-call parsers hand out argument JSON in fragments, so the
+-    payload is un-escaped incrementally to keep ``custom_tool_call_input``
+-    deltas in step with the value the item finally reports.
+-    """
+-    start = _payload_start(buffer)
+-    if start is None:
+-        return ""
++def _decode_json_string_prefix(buffer: str, start: int) -> Tuple[str, int, bool]:
+     out = []
+     i, n = start, len(buffer)
+     while i < n:
+         ch = buffer[i]
+         if ch == '"':
+-            break
++            return "".join(out), i + 1, True
+         if ch != "\\":
+             out.append(ch)
+             i += 1
+@@ -190,7 +181,45 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
+             i = decoded[1]
+             continue
+         break
+-    return "".join(out)
++    return "".join(out), i, False
++
++
++def decode_custom_tool_input_prefix(buffer: str) -> str:
++    """Longest fully decodable payload prefix in a partial argument buffer."""
++    start = _payload_start(buffer)
++    return "" if start is None else _decode_json_string_prefix(buffer, start)[0]
++
++
++class CustomToolInputDecoder:
++    """Decode only newly received shim-input characters across JSON fragments."""
++
++    def __init__(self) -> None:
++        self._markers = (f'"{CUSTOM_TOOL_INPUT_KEY}"', ":", '"')
++        self._marker_index = 0
++        self._pending = ""
++        self._closed = False
++
++    def feed(self, text: str) -> str:
++        """Return new payload characters, retaining incomplete JSON escapes."""
++        if self._closed:
++            return ""
++        buffer = self._pending + text
++        while self._marker_index < len(self._markers):
++            marker = self._markers[self._marker_index]
++            at = buffer.find(marker)
++            if at < 0:
++                self._pending = buffer[-(len(marker) - 1) :] if len(marker) > 1 else ""
++                return ""
++            buffer = buffer[at + len(marker) :]
++            self._marker_index += 1
++        decoded, consumed, closed = _decode_json_string_prefix(buffer, 0)
++        self._pending = buffer[consumed:]
++        # A surrogate pair is the longest JSON escape (12 characters). Beyond
++        # that, an undecodable fragment cannot become valid by appending text.
++        self._closed = closed or len(self._pending) >= 12
++        if self._closed:
++            self._pending = ""
++        return decoded
+ 
+ 
+ DEVELOPER_BLOCK_LABEL = "Developer instructions:"
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 164aec568c2a9a9d3a74010fa329ac0651f0621d..1c6a334df921db3835046f505768cc81033b56de 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1042,6 +1042,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                 created=created,
+                 continuous_usage_stats=continuous_usage_stats,
+                 flush=finishing,
++                terminal=finish_reason_type is not None,
+                 wire=wire,
+             ):
+                 if chunk:
+@@ -3864,6 +3865,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         created: int,
+         continuous_usage_stats: bool = False,
+         flush: bool = False,
++        terminal: bool = False,
+         wire: chat_encoding_adapters.ChatWireResponse = (
+             chat_encoding_adapters.OPENAI_CHAT_WIRE
+         ),
+@@ -3871,7 +3873,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         """Process tool calls in streaming response.
+ 
+         With flush=True (the terminal delta), the parser also drains text it
+-        held back waiting for a marker that can no longer arrive.
++        held back waiting for a marker that can no longer arrive. terminal
++        marks the last chunk of the request, including a graceful abort.
+         """
+         effective_tools = self._effective_tools(request)
+         if index not in parser_dict:
+@@ -3933,6 +3936,18 @@ class OpenAIServingChat(OpenAIServingBase):
+                     logger.warning("Request %s: %s", content["meta_info"]["id"], e)
+                     raise
+ 
++        # A call first seen in the terminal chunk can be dropped by the flush or
++        # cut off by an abort; its name and prefix would describe no usable call.
++        unseen_incomplete: set[int] | None = None
++        if terminal and self.tool_call_parser == "qwen4":
++            incomplete = _incomplete_tool_call_indices(parser)
++            if incomplete:
++                unseen_incomplete = {
++                    call.tool_index
++                    for _, calls in segments
++                    for call in calls
++                    if call.name and call.tool_index in incomplete
++                }
+         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+         for normal_text, calls in segments:
+             # Yield normal text
+@@ -3968,6 +3983,17 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+             # Yield tool calls
+             for call_item in calls:
++                if unseen_incomplete and call_item.tool_index in unseen_incomplete:
++                    continue
++                visible_index = call_item.tool_index
++                if unseen_incomplete:
++                    # Hidden calls never reached the client, so later calls close
++                    # the gap they leave in the visible numbering.
++                    visible_index -= sum(
++                        1
++                        for hidden in unseen_incomplete
++                        if hidden < call_item.tool_index
++                    )
+                 # Mark that this choice has tool calls
+                 has_tool_calls[index] = True
+ 
+@@ -3989,7 +4015,7 @@ class OpenAIServingChat(OpenAIServingBase):
+ 
+                 tool_call = ToolCall(
+                     id=tool_call_id,
+-                    index=call_item.tool_index,
++                    index=visible_index,
+                     function=FunctionResponse(
+                         name=function_name,
+                         arguments=call_item.parameters,
+@@ -4000,14 +4026,14 @@ class OpenAIServingChat(OpenAIServingBase):
+                     tool_call_deltas = [
+                         ToolCall(
+                             id=tool_call_id,
+-                            index=call_item.tool_index,
++                            index=visible_index,
+                             function=FunctionResponse(name=function_name, arguments=""),
+                         )
+                     ]
+                     if call_item.parameters:
+                         tool_call_deltas.append(
+                             ToolCall(
+-                                index=call_item.tool_index,
++                                index=visible_index,
+                                 function=FunctionResponse(
+                                     arguments=call_item.parameters
+                                 ),
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index 6fc792158e3dcc3c4fa375724d720c21dc5a1b30..c7c218e92ed1fd400e4ff4a357ad177565143900 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -76,11 +76,11 @@ from sglang.srt.entrypoints.openai.protocol import (
+     UsageInfo,
+ )
+ from sglang.srt.entrypoints.openai.responses_adapters import (
++    CustomToolInputDecoder,
+     custom_tool_description,
+     custom_tool_names,
+     custom_tool_parameters,
+     decode_custom_tool_input,
+-    decode_custom_tool_input_prefix,
+     decode_reasoning_state,
+     encode_custom_tool_input,
+     encode_reasoning_state,
+@@ -2550,17 +2550,24 @@ class OpenAIServingResponses(OpenAIServingChat):
+             state = tool_call_states.get(tool_index)
+             if state is None or state.get("done"):
+                 return []
+-            arguments = state["arguments"]
++            arguments = "".join(state["arguments"])
+             events: list = []
+             if state["custom"]:
+-                payload = decode_custom_tool_input(arguments)
++                streamed_payload = "".join(state["payload"])
++                # A call cut mid-payload has no complete JSON to decode, so it
++                # reports the payload streamed to the client so far.
++                payload = (
++                    streamed_payload
++                    if tool_index in _incomplete_tool_call_indices(tool_parser)
++                    else decode_custom_tool_input(arguments)
++                )
+                 # Deltas cannot be retracted, so a payload that no longer
+                 # extends what was already streamed defers to the streamed text.
+-                if not payload.startswith(state["payload"]):
+-                    payload = state["payload"] or payload
+-                remainder = payload[len(state["payload"]) :]
++                if not payload.startswith(streamed_payload):
++                    payload = streamed_payload or payload
++                remainder = payload[len(streamed_payload) :]
+                 if remainder:
+-                    state["payload"] = payload
++                    state["payload"].append(remainder)
+                     events.append(
+                         _send_event(
+                             openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
+@@ -2835,9 +2842,12 @@ class OpenAIServingResponses(OpenAIServingChat):
+                                 "output_index": current_output_index,
+                                 "name": name,
+                                 "namespace": namespace,
+-                                "arguments": "",
++                                "arguments": [],
+                                 "custom": is_custom,
+-                                "payload": "",
++                                "payload": [],
++                                "input_decoder": CustomToolInputDecoder()
++                                if is_custom
++                                else None,
+                                 "added": False,
+                                 "done": False,
+                             }
+@@ -2875,19 +2885,11 @@ class OpenAIServingResponses(OpenAIServingChat):
+                                 )
+                             )
+                         if call.parameters:
+-                            state["arguments"] += call.parameters
++                            state["arguments"].append(call.parameters)
+                             if state["custom"]:
+-                                # The payload is a JSON string value inside the
+-                                # shim arguments, so un-escape what has arrived
+-                                # so far and stream only the new suffix.
+-                                decoded = decode_custom_tool_input_prefix(
+-                                    state["arguments"]
+-                                )
+-                                if decoded.startswith(state["payload"]) and len(
+-                                    decoded
+-                                ) > len(state["payload"]):
+-                                    delta = decoded[len(state["payload"]) :]
+-                                    state["payload"] = decoded
++                                delta = state["input_decoder"].feed(call.parameters)
++                                if delta:
++                                    state["payload"].append(delta)
+                                     yield _send_event(
+                                         openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
+                                             type="response.custom_tool_call_input.delta",
+diff --git a/python/sglang/srt/function_call/qwen4_detector.py b/python/sglang/srt/function_call/qwen4_detector.py
+index d1854bc9e9592505ce661928445508ad414e4a8b..7042c5df249a271662b2424e00237c1b28f66ad7 100644
+--- a/python/sglang/srt/function_call/qwen4_detector.py
++++ b/python/sglang/srt/function_call/qwen4_detector.py
+@@ -46,12 +46,21 @@ TOOL_CALL_CLOSE = "</tool_call>"
+ # rather than the checkpoint's regex, which backtracks cubically on repeated
+ # unclosed function lines.
+ _FUNCTION_HEADERS = ("\n<function=", "\r\n<function=")
++_FUNCTION_CLOSE = "</function>"
+ _MAX_HEADER_LEN = max(len(header) for header in _FUNCTION_HEADERS)
+-_CALL_END_RE = re.compile(rf"</function>\r?\n{re.escape(TOOL_CALL_CLOSE)}")
+-# Characters of the body kept so closing lines split across chunks are found.
+-_CALL_END_OVERLAP = len("</function>\r\n") + len(TOOL_CALL_CLOSE) - 1
++_CALL_END_RE = re.compile(
++    rf"{re.escape(_FUNCTION_CLOSE)}\r?\n{re.escape(TOOL_CALL_CLOSE)}"
++)
+ _PARAMETER_OPEN = "<parameter="
+ _PARAMETER_CLOSE = "</parameter>"
++# Lines that end a parameter or a call: a chunk may end inside one of them,
++# and those trailing bytes are held back until the line is complete.
++_CALL_MARKERS = (
++    _PARAMETER_CLOSE,
++    f"{_FUNCTION_CLOSE}\n{TOOL_CALL_CLOSE}",
++    f"{_FUNCTION_CLOSE}\r\n{TOOL_CALL_CLOSE}",
++)
++_MAX_MARKER_LEN = max(len(marker) for marker in _CALL_MARKERS)
+ _THINK_OPEN = "<think>"
+ _THINK_CLOSE = "</think>"
+ # Where a parameter schema's reference to the whole parameters schema ("#")
+@@ -80,6 +89,13 @@ class _Block(NamedTuple):
+     body: Optional[str]
+ 
+ 
++class _BlockProgress(NamedTuple):
++    """The settled portion of a call that has not reached its closing tag."""
++
++    name_line: str
++    body: str
++
++
+ def _resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
+     """The schema a local ``$ref`` (``#``, ``#/$defs/X``, ``#/definitions/X``)
+     points to; None for any other reference."""
+@@ -321,7 +337,8 @@ def _parse_parameters(
+     closed where the body can only continue outside it: at the end of the
+     body and, with ``split``, at the opening line of a parameter in
+     ``declared`` not read yet. Anything else raises ToolCallParseError;
+-    nothing is skipped.
++    nothing is skipped. A parameter written more than once keeps its first
++    value, so later text cannot change an argument already streamed.
+     """
+     lines = body.split("\n")
+     if lines[-1] == "":
+@@ -349,7 +366,7 @@ def _parse_parameters(
+             raise _malformed(
+                 f"a parameter ends with a closing line other than {_PARAMETER_CLOSE}"
+             )
+-        values[key] = "\n".join(value_lines)
++        values.setdefault(key, "\n".join(value_lines))
+ 
+     for index, line in enumerate(lines):
+         if key is None:
+@@ -360,7 +377,7 @@ def _parse_parameters(
+                 raise _malformed("text outside a parameter")
+             continue
+         if line == _PARAMETER_CLOSE:
+-            values[key] = "\n".join(value_lines)
++            values.setdefault(key, "\n".join(value_lines))
+             key = None
+             continue
+         if (
+@@ -371,7 +388,7 @@ def _parse_parameters(
+             # A misspelled closing line such as </parameter1>.
+             if not value_lines:
+                 raise _malformed("a parameter has no value")
+-            values[key] = "\n".join(value_lines)
++            values.setdefault(key, "\n".join(value_lines))
+             repaired = True
+             key = None
+             continue
+@@ -452,6 +469,225 @@ def _read_arguments(
+     return arguments, parameters.repaired
+ 
+ 
++class _ArgumentStreamer:
++    """Streams a call's arguments as a JSON prefix while its text arrives.
++
++    The body of a call arrives in pieces of any size, split anywhere. Each
++    piece is read once: a line is read as far as it has arrived, a string value
++    is escaped as its characters arrive, a value of another type waits for its
++    closing line, and the closing brace waits for the call to end. Whatever
++    cannot be emitted with certainty stops the stream; the call is decoded as a
++    whole when it closes, so every emitted prefix only has to be a prefix of
++    that JSON.
++
++    A value is streamed open only when its schema admits nothing but a string:
++    a union such as ``["string", "integer"]`` may decode ``12`` as an integer,
++    so the text of such a value is not known to be the value.
++    """
++
++    def __init__(self, name: str, tools: Optional[list[Tool]]):
++        function = _function(name, tools)
++        self._root_schema = (
++            function.parameters
++            if function is not None and isinstance(function.parameters, dict)
++            else None
++        )
++        self._properties = get_schema_properties(self._root_schema)
++        self._additional = (self._root_schema or {}).get("additionalProperties")
++        self._declared = frozenset(self._properties)
++        # Encoded arguments JSON pieces not taken yet, and whether a parameter
++        # entry was started, so the next one is preceded by a comma.
++        self._new: list[str] = []
++        self._has_entry = False
++        # The parameter being read, its complete value lines, and whether its
++        # value may be streamed before the closing line.
++        self._key: Optional[str] = None
++        self._lines: list[str] = []
++        self._streamable = False
++        # The key of the open value, once part of it is streamed, and how many
++        # of its line separators are in the stream.
++        self._open_key: Optional[str] = None
++        self._separators = 0
++        # The line no newline has ended yet, in the pieces it arrived in;
++        # whether it is known to be value text, and how much is streamed.
++        self._line_parts: list[str] = []
++        self._line_held = ""
++        self._line_is_value = False
++        self._line_sent = 0
++        self._seen: set[str] = set()
++        self._stopped = False
++
++    def feed(self, text: str) -> None:
++        """Read the next piece of the call's body."""
++        if self._stopped or not text:
++            return
++        start = 0
++        while True:
++            newline = text.find("\n", start)
++            if newline < 0:
++                tail = text[start:]
++                if tail:
++                    at_line_start = not self._line_parts
++                    self._line_parts.append(tail)
++                else:
++                    at_line_start = False
++                self._stream_partial_line(tail, at_line_start)
++                return
++            line = text[start:newline]
++            if self._line_parts:
++                line = "".join(self._line_parts) + line
++            self._line_parts = []
++            self._line_held = ""
++            if line.endswith("\r"):
++                line = line[:-1]
++            self._accept(line)
++            if self._stopped:
++                self._line_parts = []
++                self._line_held = ""
++                return
++            start = newline + 1
++
++    @property
++    def started(self) -> bool:
++        """Whether some of the arguments JSON has been produced."""
++        return self._open_key is not None or bool(self._seen)
++
++    def take(self) -> str:
++        """The arguments JSON text not sent yet."""
++        text = "".join(self._new)
++        self._new = []
++        return text
++
++    def _accept(self, line: str) -> None:
++        """Read one complete line, without its newline."""
++        if self._key is None:
++            key = _parameter_key(line)
++            if key is not None:
++                if key in self._seen:
++                    # Written again: the first value is the one kept.
++                    self._stopped = True
++                    return
++                self._key = key
++                self._lines = []
++                self._line_is_value = False
++                self._line_sent = 0
++                schema = self._properties.get(key, self._additional)
++                self._streamable = (
++                    _schema_types(schema, self._root_schema) == _STRING_ONLY
++                )
++                return
++            if line.strip():
++                self._stopped = True
++            return
++        if self._line_is_value:
++            # The line started with a character no marker starts with.
++            self._finish_value_line(line)
++            return
++        if line == _PARAMETER_CLOSE:
++            self._close_value()
++            return
++        if line.startswith("</"):
++            # A closing line that another reading may let close this value.
++            self._stopped = True
++            return
++        key = _parameter_key(line)
++        if (
++            key is not None
++            and key != self._key
++            and key in self._declared
++            and key not in self._seen
++        ):
++            # Here another parameter may start, or this value may continue.
++            self._stopped = True
++            return
++        if line:
++            self._start_value_line()
++            # The line is complete: emit it and close the partial-line state.
++            self._finish_value_line(line)
++        else:
++            self._lines.append(line)
++
++    def _stream_partial_line(self, tail: str, at_line_start: bool) -> None:
++        """Stream the part of the last line that can no longer change."""
++        if self._stopped or self._key is None or not self._streamable:
++            return
++        segment = self._line_held + tail
++        # A trailing carriage return may be the first half of a CRLF.
++        end = len(segment) - 1 if segment.endswith("\r") else len(segment)
++        if self._line_is_value:
++            self._emit(segment[:end])
++            self._line_sent += end
++            self._line_held = segment[end:]
++            return
++        if not at_line_start or not segment or segment[0] == "<":
++            return
++        # A line that does not start with '<' is value text under every reading.
++        self._start_value_line()
++        self._emit(segment[:end])
++        self._line_sent = end
++        self._line_held = segment[end:]
++
++    def _start_value_line(self) -> None:
++        """Open the value entry and its separators, so a line can stream."""
++        if not self._streamable or self._line_is_value:
++            return
++        if self._open_key is None:
++            self._new.append(
++                ("{" if not self._has_entry else ", ")
++                + json.dumps(self._key, ensure_ascii=False)
++                + ': "'
++            )
++            self._open_key = self._key
++            self._has_entry = True
++        missing = len(self._lines) - self._separators
++        if missing:
++            # Blank lines are read normally, and reach the stream only once a
++            # line follows them, or the value closes. The newline joining two
++            # value lines is written as the two characters JSON escapes it to.
++            self._new.append("\\n" * missing)
++            self._separators = len(self._lines)
++        self._line_is_value = True
++
++    def _finish_value_line(self, line: str) -> None:
++        self._emit(line[self._line_sent :])
++        self._lines.append(line)
++        self._line_is_value = False
++        self._line_sent = 0
++
++    def _emit(self, text: str) -> None:
++        if text and self._line_is_value:
++            self._new.append(json.dumps(text, ensure_ascii=False)[1:-1])
++
++    def _close_value(self) -> None:
++        key = self._key
++        value = _decode_value(
++            "\n".join(self._lines),
++            self._properties.get(key, self._additional),
++            self._root_schema,
++        )
++        if self._open_key is not None:
++            missing = len(self._lines) - 1 - self._separators
++            if missing > 0:
++                self._new.append("\\n" * missing)
++            self._new.append('"')
++        else:
++            self._new.append(
++                ("{" if not self._has_entry else ", ")
++                + json.dumps(key, ensure_ascii=False)
++                + ": "
++                + json.dumps(value, ensure_ascii=False)
++            )
++            self._has_entry = True
++        self._seen.add(key)
++        self._key = None
++        self._lines = []
++        self._streamable = False
++        self._open_key = None
++        self._separators = 0
++        self._line_is_value = False
++        self._line_sent = 0
++
++
+ def _decode_block(
+     block: _Block, tools: Optional[list[Tool]]
+ ) -> tuple[dict[str, Any], bool]:
+@@ -832,6 +1068,8 @@ class _CallScanner:
+         # Pieces of the block being read; None outside a block.
+         self._parts: Optional[list[str]] = None
+         self._name_line: Optional[str] = None
++        # How many bytes of the current block's body were reported already.
++        self._reported = 0
+ 
+     @staticmethod
+     def _function_name_start(data: str, start: int) -> Optional[int]:
+@@ -853,8 +1091,19 @@ class _CallScanner:
+                 return size
+         return 0
+ 
+-    def feed(self, text: str) -> list[Union[str, _Block]]:
+-        events: list[Union[str, _Block]] = []
++    @staticmethod
++    def _partial_marker_len(data: str, start: int) -> int:
++        """Length of the trailing bytes that may still become a line marker."""
++        marker_start = data.find("<", max(start, len(data) - _MAX_MARKER_LEN))
++        while marker_start >= 0:
++            suffix = data[marker_start:]
++            if any(marker.startswith(suffix) for marker in _CALL_MARKERS):
++                return len(suffix)
++            marker_start = data.find("<", marker_start + 1)
++        return 0
++
++    def feed(self, text: str) -> list[Union[str, _Block, _BlockProgress]]:
++        events: list[Union[str, _Block, _BlockProgress]] = []
+         data = self._held + text
+         self._held = ""
+         pos = 0
+@@ -882,6 +1131,7 @@ class _CallScanner:
+                     continue
+                 self._parts = []
+                 self._name_line = None
++                self._reported = 0
+                 pos = name_start
+             if self._name_line is None:
+                 newline = data.find("\n", pos)
+@@ -894,20 +1144,29 @@ class _CallScanner:
+                 pos = newline + 1
+             call_end = _CALL_END_RE.search(data, pos)
+             if call_end is None:
+-                # The end of the body may be the start of the closing lines.
+-                settled = max(pos, len(data) - _CALL_END_OVERLAP)
+-                self._parts.append(data[pos:settled])
++                # A line marker split across chunks is held back from the
++                # block and the client until the line is complete.
++                settled = len(data) - self._partial_marker_len(data, pos)
++                if settled > pos:
++                    chunk = data[pos:settled]
++                    events.append(_BlockProgress(self._name_line, chunk))
++                    self._parts.append(chunk)
++                    self._reported += len(chunk)
+                 self._held = data[settled:]
+                 return events
++            body = "".join(self._parts) + data[pos : call_end.start()]
++            if len(body) > self._reported:
++                events.append(_BlockProgress(self._name_line, body[self._reported :]))
+             self._parts.append(data[pos : call_end.start()])
+             events.append(_Block(self._name_line, "".join(self._parts)))
+             self._parts = None
++            self._reported = 0
+             pos = call_end.end()
+ 
+-    def finish(self) -> list[Union[str, _Block]]:
++    def finish(self) -> list[Union[str, _Block, _BlockProgress]]:
+         """End of the output: what is still held is content, unless a call was
+         opened, which is then a block without a body."""
+-        events: list[Union[str, _Block]] = []
++        events: list[Union[str, _Block, _BlockProgress]] = []
+         if self._parts is not None or self._held.startswith(TOOL_CALL_OPEN):
+             events.append(_Block(self._name_line or "", None))
+         elif self._held:
+@@ -930,12 +1189,14 @@ class Qwen4Detector(BaseFormatDetector):
+         </function>
+         </tool_call>
+ 
+-    A call is emitted whole once its closing lines arrive. A block that does
+-    not become a call (the output ends inside it, or its body is not a list of
+-    parameters) is never content and never a call: it is dropped,
+-    ``parse_error`` describes it, and ``incomplete_tool_call_indices`` holds
+-    the index an unfinished call would have had. Serving raises ``parse_error``
+-    when the model ended the turn itself, and keeps ``length`` otherwise.
++    A function name is emitted when its arguments start streaming, and string
++    arguments stream as escaped JSON fragments as their text arrives. A block
++    that does not become a complete call (the output ends inside it, or its
++    body is not a list of parameters) is dropped, and ``parse_error``
++    describes it. ``incomplete_tool_call_indices`` holds the index a cut-off
++    call would have had, and the index of a call the client saw announced but
++    that was dropped. Serving raises ``parse_error`` when the model ended the
++    turn itself, and keeps ``length`` otherwise.
+     """
+ 
+     def __init__(self):
+@@ -946,6 +1207,11 @@ class Qwen4Detector(BaseFormatDetector):
+         self.incomplete_tool_call_indices: set[int] = set()
+         self.repaired_tool_call_count = 0
+         self._scanner = _CallScanner()
++        # Reads the call's arguments as their text arrives; None between calls.
++        self._streamer: Optional[_ArgumentStreamer] = None
++        # Arguments JSON already passed to the client for the streaming call,
++        # as pieces; joined when the call ends rather than per chunk.
++        self._sent: list[str] = []
+         # Text after a block is dropped while it is only whitespace.
+         self._after_block = False
+         self._held_space: list[str] = []
+@@ -957,11 +1223,24 @@ class Qwen4Detector(BaseFormatDetector):
+         stream = type(self)()
+         results = [*stream.parse_streaming_segments(text, tools), stream.finish(tools)]
+         self.parse_error = stream.parse_error
+-        self.incomplete_tool_call_indices = stream.incomplete_tool_call_indices
+         self.repaired_tool_call_count = stream.repaired_tool_call_count
++        calls = [call for call in stream.prev_tool_call_arr if call]
++        # The calls are renumbered here; an index no returned call has is
++        # reported past the last one, where marking an item cannot hit a call.
++        self.incomplete_tool_call_indices = {
++            len(calls) + rank
++            for rank, _ in enumerate(sorted(stream.incomplete_tool_call_indices))
++        }
+         return StreamingParseResult(
+             normal_text="".join(result.normal_text for result in results),
+-            calls=[call for result in results for call in result.calls],
++            calls=[
++                ToolCallItem(
++                    tool_index=index,
++                    name=call["name"],
++                    parameters=json.dumps(call["arguments"], ensure_ascii=False),
++                )
++                for index, call in enumerate(calls)
++            ],
+         )
+ 
+     def _content(self, text: str) -> str:
+@@ -978,40 +1257,114 @@ class Qwen4Detector(BaseFormatDetector):
+     def _call(self, block: _Block, tools: list[Tool]) -> Optional[ToolCallItem]:
+         self._after_block = True
+         self._held_space = []
++        self._streamer = None
++        announced = self.current_tool_name_sent
++        tool_index = self.current_tool_id if announced else self.current_tool_id + 1
++        sent = "".join(self._sent)
++        self._sent = []
+         if block.body is None:
+             error = ToolCallParseError(
+                 "Incomplete Qwen4 tool call: the output ended inside a "
+                 f"{TOOL_CALL_OPEN} block",
+                 error_type="incomplete_tool_call",
+             )
+-            self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
++            if announced:
++                self.streamed_args_for_tool[tool_index] = sent
++            self.incomplete_tool_call_indices.add(tool_index)
+         else:
+             try:
+                 call, repaired = _decode_block(block, tools)
+             except ToolCallParseError as exc:
+                 error = exc
++                if announced:
++                    # The client holds this call's name and arguments prefix.
++                    self.streamed_args_for_tool[tool_index] = sent
++                    self.incomplete_tool_call_indices.add(tool_index)
+             else:
+-                self.current_tool_id += 1
++                self.current_tool_id = tool_index
++                self.current_tool_name_sent = False
+                 self.repaired_tool_call_count += repaired
++                self._reserve(tool_index)
++                parameters = json.dumps(call["arguments"], ensure_ascii=False)
++                if parameters.startswith(sent):
++                    parameters = parameters[len(sent) :]
++                self.streamed_args_for_tool[tool_index] = json.dumps(
++                    call["arguments"], ensure_ascii=False
++                )
+                 item = ToolCallItem(
+-                    tool_index=self.current_tool_id,
+-                    name=call["name"],
+-                    parameters=json.dumps(call["arguments"], ensure_ascii=False),
++                    tool_index=tool_index,
++                    name=None if announced else call["name"],
++                    parameters=parameters,
+                 )
+-                self.prev_tool_call_arr.append(call)
+-                self.streamed_args_for_tool.append(item.parameters)
+-                return item
++                self.prev_tool_call_arr[tool_index] = call
++                self.incomplete_tool_call_indices.discard(tool_index)
++                return item if item.name is not None or item.parameters else None
+         # Serving logs the error with its request when it raises it.
+         logger.debug("%s; the block is dropped", error)
++        # An announced call keeps the index the client was given; a block the
++        # client never saw does not consume one.
++        if announced:
++            self.current_tool_id = tool_index
++        self.current_tool_name_sent = False
+         self.parse_error = self.parse_error or error
+         return None
+ 
++    def _reserve(self, tool_index: int) -> None:
++        """Make ``tool_index`` addressable in the per-call arrays.
++
++        An announced call keeps its index when it is dropped, so the calls
++        after it stay aligned with the indices the client was given.
++        """
++        while len(self.streamed_args_for_tool) <= tool_index:
++            self.streamed_args_for_tool.append("")
++        while len(self.prev_tool_call_arr) <= tool_index:
++            self.prev_tool_call_arr.append({})
++
++    def _progress(self, event: _BlockProgress, tools: list[Tool]) -> list[ToolCallItem]:
++        name_line = event.name_line.removesuffix("\r")
++        name = name_line[:-1].strip() if name_line.endswith(">") else ""
++        if not name:
++            return []
++        if self._streamer is None:
++            self._streamer = _ArgumentStreamer(name, tools)
++        self._streamer.feed(event.body)
++        calls: list[ToolCallItem] = []
++        if not self.current_tool_name_sent and self._streamer.started:
++            # A call is announced once its arguments start streaming: a call cut
++            # before that leaves nothing behind for the client.
++            self.current_tool_id += 1
++            self.current_tool_name_sent = True
++            self._reserve(self.current_tool_id)
++            self.incomplete_tool_call_indices.add(self.current_tool_id)
++            calls.append(
++                ToolCallItem(
++                    tool_index=self.current_tool_id,
++                    name=name,
++                    parameters="",
++                )
++            )
++        if self.current_tool_name_sent:
++            arguments = self._streamer.take()
++            if arguments:
++                self._sent.append(arguments)
++                calls.append(
++                    ToolCallItem(
++                        tool_index=self.current_tool_id,
++                        parameters=arguments,
++                    )
++                )
++        return calls
++
+     def _results(
+-        self, events: list[Union[str, _Block]], tools: list[Tool]
++        self, events: list[Union[str, _Block, _BlockProgress]], tools: list[Tool]
+     ) -> list[StreamingParseResult]:
+         """Results in generation order; each is sent text first, then calls."""
+         results: list[tuple[list[str], list[ToolCallItem]]] = [([], [])]
+         for event in events:
++            if isinstance(event, _BlockProgress):
++                calls = self._progress(event, tools)
++                results[-1][1].extend(calls)
++                continue
+             if isinstance(event, _Block):
+                 call = self._call(event, tools)
+                 if call is not None:
+diff --git a/test/registered/unit/entrypoints/openai/test_responses_custom_tools.py b/test/registered/unit/entrypoints/openai/test_responses_custom_tools.py
+index 48f99b89cf20e5ddf8637f808fbabde77b0d6f1a..0e72f85febb26a2d16ada42e7c4b7137bf4970c4 100644
+--- a/test/registered/unit/entrypoints/openai/test_responses_custom_tools.py
++++ b/test/registered/unit/entrypoints/openai/test_responses_custom_tools.py
+@@ -1,4 +1,5 @@
+ import asyncio
++import json
+ import unittest
+ from unittest.mock import Mock
+ 
+@@ -13,6 +14,7 @@ from utils import (
+ 
+ from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
+ from sglang.srt.entrypoints.openai.responses_adapters import (
++    CustomToolInputDecoder,
+     decode_custom_tool_input,
+     decode_custom_tool_input_prefix,
+     decode_reasoning_state,
+@@ -47,6 +49,25 @@ def _custom_request(**kwargs) -> ResponsesRequest:
+ 
+ 
+ class CustomToolAdapterTestCase(CustomTestCase):
++    def test_incremental_payload_decoder_preserves_every_decodable_prefix(self):
++        buffers = [
++            json.dumps({"input": value}, ensure_ascii=ascii_only)
++            for value in ("", "plain", "{", 'quote " and slash \\ and\n😀')
++            for ascii_only in (False, True)
++        ] + ['{"input": "\\uD83D\\u0041', '{"input": "bad\\q', '{"other": "none"}']
++        for buffer in buffers:
++            for width in (1, 2, 7, len(buffer)):
++                with self.subTest(buffer=buffer, width=width):
++                    decoder = CustomToolInputDecoder()
++                    seen = ""
++                    for end in range(width, len(buffer) + width, width):
++                        stop = min(end, len(buffer))
++                        seen += decoder.feed(buffer[end - width : stop])
++                        self.assertEqual(
++                            seen, decode_custom_tool_input_prefix(buffer[:stop])
++                        )
++                    self.assertEqual(decoder.feed(" ignored"), "")
++
+     def test_payload_survives_encode_decode(self):
+         for payload in ("pwd", 'echo "hi"', "a\nb\tc", "naïve 😀", "{not json}"):
+             self.assertEqual(
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_chat.py b/test/registered/unit/entrypoints/openai/test_serving_chat.py
+index 6c06e03cda0dab75021b98b50553d71cbb547929..4ead87fdb3358d9c841d5dfa60d1f8c604ae09f1 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_chat.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_chat.py
+@@ -7671,7 +7671,7 @@ class TestQwen4Serving(CustomTestCase):
+         }
+         return chat._build_chat_response(request, [output], 0)
+ 
+-    def _stream_lines(self, chat, request, text, finish_reason):
++    def _stream_lines(self, chat, request, text, finish_reason, flush=True):
+         async def collect():
+             return [
+                 line
+@@ -7688,7 +7688,8 @@ class TestQwen4Serving(CustomTestCase):
+                     request=request,
+                     has_tool_calls={},
+                     created=0,
+-                    flush=True,
++                    flush=flush,
++                    terminal=finish_reason is not None,
+                 )
+             ]
+ 
+@@ -7716,6 +7717,88 @@ class TestQwen4Serving(CustomTestCase):
+             [("Working on it. ", None)],
+         )
+ 
++    def test_abort_while_arguments_stream_sends_no_empty_remainder(self):
++        """An aborted call is not a completed call with empty arguments."""
++        chat = self._chat(reasoning_parser=None)
++        request = self._tool_request(stream=True)
++        parser = FunctionCallParser(request.tools, "qwen4")
++        parser.parse_stream_chunk(
++            "Working on it. <tool_call>\n<function=run_shell>\n"
++            "<parameter=command>\necho hi\n"
++        )
++
++        # A graceful abort skips the terminal flush, so the call is still
++        # reserved when the final remainder check runs.
++        chunk = chat._check_for_unstreamed_tool_args(
++            parser, {"meta_info": {"id": "chatcmpl-test"}}, request, 0, 0
++        )
++
++        self.assertIsNone(chunk)
++
++    def test_abort_does_not_announce_a_call_first_seen_in_its_chunk(self):
++        """A call cut off by an abort leaves nothing the client can use."""
++        chat = self._chat(reasoning_parser=None)
++        text = (
++            "Working. <tool_call>\n<function=run_shell>\n<parameter=command>\necho hi"
++        )
++
++        lines = self._stream_lines(
++            chat, self._tool_request(stream=True), text, {"type": "abort"}, flush=False
++        )
++        deltas = [
++            json.loads(line[len("data: ") :])["choices"][0]["delta"] for line in lines
++        ]
++
++        self.assertEqual(
++            [(delta["content"], delta.get("tool_calls")) for delta in deltas],
++            [("Working. ", None)],
++        )
++
++    def test_a_dropped_terminal_call_leaves_no_gap_in_visible_indices(self):
++        """Hiding a rejected call keeps the visible indices contiguous."""
++        chat = self._chat(reasoning_parser=None)
++        tools = [
++            {
++                "type": "function",
++                "function": {
++                    "name": "write_file",
++                    "parameters": {
++                        "type": "object",
++                        "properties": {"path": {"type": "string"}},
++                        "required": ["path"],
++                    },
++                },
++            },
++            {
++                "type": "function",
++                "function": {
++                    "name": "ping",
++                    "parameters": {"type": "object", "properties": {}},
++                },
++            },
++        ]
++        text = (
++            "done <tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/x\n"
++            "</parameter>\nnot a parameter\n</function>\n</tool_call>"
++            "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
++        )
++        request = ChatCompletionRequest(
++            model="x", messages=self.MESSAGES, tools=tools, stream=True
++        )
++
++        lines = self._stream_lines(chat, request, text, {"type": "length"})
++        deltas = [
++            json.loads(line[len("data: ") :])["choices"][0]["delta"] for line in lines
++        ]
++        named = [
++            (call["index"], call["function"]["name"])
++            for delta in deltas
++            for call in delta.get("tool_calls") or []
++            if call["function"]["name"]
++        ]
++
++        self.assertEqual(named, [(0, "ping")])
++
+     def test_call_unfinished_at_a_natural_stop_is_a_typed_error(self):
+         """A turn the model ended inside a call is not a silent `stop`."""
+         chat = self._chat(reasoning_parser=None)
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py b/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py
+index 00cdc86aa696d103def6620e904b1eccacbb7cf0..a3c281b83a18a10aa260459784ebd830c6c4078e 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py
+@@ -1,6 +1,8 @@
+ import asyncio
+ import json
++import time
+ import unittest
++from statistics import median
+ from types import SimpleNamespace
+ from unittest.mock import Mock, patch
+ 
+@@ -49,6 +51,128 @@ RESPONSE_TEMPLATE = {
+ 
+ 
+ class NonHarmonyStreamTestCase(CustomTestCase):
++    def test_long_custom_argument_cpu_growth_is_bounded(self):
++        """Four times the input must not rescan every accumulated JSON prefix."""
++        serving = make_serving()
++        serving.reasoning_parser = None
++        serving.tool_call_parser = "qwen4"
++
++        def measure(size):
++            value = "a" * size
++            raw = (
++                "<tool_call>\n<function=emit_text>\n<parameter=input>\n"
++                + value
++                + "\n</parameter>\n</function>\n</tool_call>"
++            )
++            cuts = [*range(256, len(raw), 256), len(raw)]
++            chunks = [
++                engine_chunk(raw[:end], i + 1, finish=end == len(raw))
++                for i, end in enumerate(cuts)
++            ]
++            samples = []
++            for _ in range(3):
++                request = ResponsesRequest(
++                    model="x",
++                    input="hi",
++                    stream=True,
++                    store=False,
++                    tools=[
++                        {
++                            "type": "custom",
++                            "name": "emit_text",
++                            "format": {"type": "text"},
++                        }
++                    ],
++                )
++                fixture = StreamFixture(serving, request)
++                start = time.process_time()
++                events = fixture.run(chunks)
++                samples.append(time.process_time() - start)
++                done = [
++                    p["input"]
++                    for p in event_payloads(events)
++                    if p["type"] == "response.custom_tool_call_input.done"
++                ]
++                self.assertEqual(done, [value])
++            return median(samples)
++
++        measure(1024)  # Exclude first-use protocol initialization from the ratio.
++        small, large = measure(32768), measure(131072)
++        self.assertLess(large, 8 * small + 0.02, (small, large))
++
++    def test_qwen4_aborted_first_string_is_not_a_completed_function_call(self):
++        serving = make_serving()
++        serving.reasoning_parser = None
++        serving.tool_call_parser = "qwen4"
++        request = ResponsesRequest(
++            model="x",
++            input="hi",
++            stream=True,
++            store=False,
++            tools=[
++                {
++                    "type": "function",
++                    "name": "get_weather",
++                    "parameters": {
++                        "type": "object",
++                        "properties": {"city": {"type": "string"}},
++                    },
++                }
++            ],
++        )
++        raw = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
++        terminal = engine_chunk(raw, 2, finish=True)
++        terminal["meta_info"]["finish_reason"] = {"type": "abort"}
++        events = StreamFixture(serving, request).run([engine_chunk(raw), terminal])
++        items = [
++            p["item"]
++            for p in event_payloads(events)
++            if p["type"] == "response.output_item.done"
++            and p["item"]["type"] == "function_call"
++        ]
++        self.assertEqual(len(items), 1)
++        self.assertEqual(items[0]["status"], "incomplete")
++        self.assertEqual(items[0]["arguments"], '{"city": "Par')
++
++    def test_qwen4_cut_custom_input_keeps_the_streamed_payload(self):
++        for value in ("{", "Hello"):
++            with self.subTest(value=value):
++                serving = make_serving()
++                serving.reasoning_parser = None
++                serving.tool_call_parser = "qwen4"
++                request = ResponsesRequest(
++                    model="x",
++                    input="hi",
++                    stream=True,
++                    store=False,
++                    tools=[
++                        {
++                            "type": "custom",
++                            "name": "emit_text",
++                            "format": {"type": "text"},
++                        }
++                    ],
++                )
++                raw = "<tool_call>\n<function=emit_text>\n<parameter=input>\n" + value
++                terminal = engine_chunk(raw, 2, finish=True)
++                terminal["meta_info"]["finish_reason"] = {"type": "length"}
++                events = StreamFixture(serving, request).run(
++                    [engine_chunk(raw), terminal]
++                )
++                payloads = event_payloads(events)
++                deltas = "".join(
++                    p["delta"]
++                    for p in payloads
++                    if p["type"] == "response.custom_tool_call_input.delta"
++                )
++                done = [
++                    p["input"]
++                    for p in payloads
++                    if p["type"] == "response.custom_tool_call_input.done"
++                ]
++                self.assertEqual(deltas, value)
++                self.assertEqual(done, [value])
++
+     def test_beam_cut_off_regions_match_full_output(self):
+         serving = make_serving()
+         serving.reasoning_parser = "beam"
+diff --git a/test/registered/unit/function_call/test_qwen4_detector.py b/test/registered/unit/function_call/test_qwen4_detector.py
+index 5e41e186d94edbf16ec3c0d112e9348ebca3e60d..cfa2d56a0229b25e0900dbf92ff10f5381c81ef5 100644
+--- a/test/registered/unit/function_call/test_qwen4_detector.py
++++ b/test/registered/unit/function_call/test_qwen4_detector.py
+@@ -1,6 +1,7 @@
+ """Qwen4Detector: the calls and text a client receives, non-streaming and at
+ every way of chunking the same output."""
+ 
++import argparse
+ import gc
+ import json
+ import sys
+@@ -10,6 +11,7 @@ import pytest
+ from xgrammar import Grammar
+ from xgrammar.testing import _is_grammar_accept_string
+ 
++import sglang.srt.function_call.qwen4_detector as qwen4_detector
+ from sglang.srt.entrypoints.openai.protocol import (
+     Function,
+     Tool,
+@@ -92,18 +94,23 @@ def _stream(text: str, cuts: list[int], tools: list[Tool] = TOOLS):
+             arguments[call.tool_index] = (
+                 arguments.get(call.tool_index, "") + call.parameters
+             )
+-    assert sorted(arguments) == list(range(len(arguments)))
+-    # What serving would still send as the last call's remaining arguments.
++    # Name-only events for calls that are later dropped are not completed calls.
++    # A reserved index that never completed stays an empty placeholder.
+     detector = parser.detector
+-    if detector.prev_tool_call_arr:
+-        last = len(detector.prev_tool_call_arr) - 1
++    completed = [
++        index for index, call in enumerate(detector.prev_tool_call_arr) if call
++    ]
++    # Every completed call's client-visible arguments are its final JSON, and
++    # so is what serving would have sent.
++    for index in completed:
+         expected = json.dumps(
+-            detector.prev_tool_call_arr[last]["arguments"], ensure_ascii=False
++            detector.prev_tool_call_arr[index]["arguments"], ensure_ascii=False
+         )
+-        assert detector.streamed_args_for_tool[last] == expected
++        assert arguments[index] == expected
++        assert detector.streamed_args_for_tool[index] == expected
+     return (
+         normal_text,
+-        [(names[index], _arguments(arguments[index])) for index in sorted(arguments)],
++        [(names[index], _arguments(arguments[index])) for index in completed],
+         _dropped(parser),
+     )
+ 
+@@ -365,7 +372,8 @@ def test_output_parses_the_same_however_it_is_chunked(case):
+ 
+ def test_dropped_call_is_reported_to_serving():
+     """Serving learns of a dropped block from the detector: the index an
+-    unfinished call would have had, and the error to raise at a natural stop."""
++    unfinished call would have had, and the index of a call the client saw
++    announced before it was dropped, so the response marks both incomplete."""
+     parser = FunctionCallParser(TOOLS, "qwen4")
+     parser.parse_non_stream(_call("ping") + _TRUNCATED_CALL)
+     assert parser.detector.incomplete_tool_call_indices == {1}
+@@ -374,12 +382,30 @@ def test_dropped_call_is_reported_to_serving():
+     parser = FunctionCallParser(TOOLS, "qwen4")
+     parser.parse_stream_chunk(OUTPUTS["text_between_parameters"][0])
+     parser.parse_stream_end()
+-    assert parser.detector.incomplete_tool_call_indices == set()
++    # test_fn was announced with its s argument before the block was dropped.
++    assert parser.detector.incomplete_tool_call_indices == {0}
+     assert parser.detector.parse_error.error_type == MALFORMED
+     # Neither the payload nor the markup is in the message a client would see.
+     assert "junk" not in str(parser.detector.parse_error)
+ 
+ 
++def test_a_dropped_call_does_not_mark_the_next_call_incomplete():
++    """A response marks a call incomplete by its index; the index of a call that
++    was dropped must not land on the call that took its place."""
++    malformed = (
++        "<tool_call>\n<function=write_file>\n<parameter=path>\nabc\n</parameter>\n"
++        "junk\n</function>\n</tool_call>"
++    )
++    parser = FunctionCallParser(TOOLS, "qwen4")
++    _, calls = parser.parse_non_stream(malformed + _call("ping"))
++    indices = {call.tool_index for call in calls}
++
++    assert [(call.tool_index, call.name) for call in calls] == [(0, "ping")]
++    assert parser.detector.incomplete_tool_call_indices.isdisjoint(indices)
++    assert parser.detector.incomplete_tool_call_indices
++    assert _dropped(parser) == MALFORMED
++
++
+ @pytest.mark.parametrize(
+     "finish_reason, raises",
+     [
+@@ -549,6 +575,45 @@ def test_whitespace_after_a_call_streams_in_linear_time():
+     assert _seconds(stream(80_000)) < 8 * _seconds(stream(20_000))
+ 
+ 
++def test_partial_marker_scan_skips_chunks_without_opening_angle_bracket(monkeypatch):
++    calls = 0
++
++    class Marker:
++        def __init__(self, value: str):
++            self.value = value
++
++        def startswith(self, suffix: str) -> bool:
++            nonlocal calls
++            calls += 1
++            return self.value.startswith(suffix)
++
++    monkeypatch.setattr(
++        qwen4_detector,
++        "_CALL_MARKERS",
++        tuple(Marker(marker) for marker in qwen4_detector._CALL_MARKERS),
++    )
++    assert qwen4_detector._CallScanner._partial_marker_len("x" * 32, 0) == 0
++    assert calls == 0
++
++
++def test_long_argument_streams_in_linear_time_with_small_chunks():
++    """A value arriving in fixed small chunks is appended and scanned once,
++    not copied and rescanned with every chunk."""
++
++    def stream(size: int):
++        def run():
++            parser = FunctionCallParser(TOOLS, "qwen4")
++            text = _call("test_fn", s="a" * size)
++            for offset in range(0, len(text), 32):
++                parser.parse_stream_chunk(text[offset : offset + 32])
++            parser.parse_stream_end()
++
++        return run
++
++    stream(16_000)()
++    assert _seconds(stream(1_048_576)) < 8 * _seconds(stream(262_144))
++
++
+ @pytest.mark.parametrize(
+     "text",
+     [
+@@ -892,18 +957,219 @@ def test_call_to_an_undeclared_function_is_forwarded():
+     assert _stream(text, list(range(1, len(text)))) == _non_stream(text)
+ 
+ 
+-def test_call_is_sent_once_complete_and_never_as_fragments():
+-    """Nothing of a call reaches the client before its closing lines do, so a
+-    stream cut mid-call leaves no half-sent call behind."""
++def test_call_name_and_arguments_stream_when_a_value_starts():
++    """A call is announced once its arguments start streaming: from then on the
++    name and the string argument stream, while the completed call still reaches
++    serving as one JSON value ending in the buffered suffix."""
+     parser = FunctionCallParser(TOOLS, "qwen4")
+     text = _call("test_fn", s="hello", i="12")
+-    for char in text[:-1]:
+-        assert parser.parse_stream_chunk(char) == ("", [])
++    seen = []
++    cut = text.index("hello")
++    for char in text[:cut]:
++        normal_text, calls = parser.parse_stream_chunk(char)
++        assert normal_text == ""
++        assert calls == []
+     assert parser.detector.prev_tool_call_arr == []
++    normal_text, calls = parser.parse_stream_chunk(text[cut])
++    assert normal_text == ""
++    # The name arrived with the first character of the value; the index is
++    # reserved, not completed.
++    assert [(call.tool_index, call.name, call.parameters) for call in calls] == [
++        (0, "test_fn", ""),
++        (0, None, '{"s": "h'),
++    ]
++    seen.extend(calls)
++    for char in text[cut + 1 : -1]:
++        normal_text, calls = parser.parse_stream_chunk(char)
++        assert normal_text == ""
++        seen.extend(calls)
++    assert parser.detector.prev_tool_call_arr == [{}]
+     normal_text, calls = parser.parse_stream_chunk(text[-1])
+     assert normal_text == ""
+-    assert [(call.tool_index, call.name) for call in calls] == [(0, "test_fn")]
+-    assert json.loads(calls[0].parameters) == {"s": "hello", "i": 12}
++    seen.extend(calls)
++    assert json.loads("".join(call.parameters for call in seen)) == {
++        "s": "hello",
++        "i": 12,
++    }
++
++
++def test_string_argument_streams_from_the_value_start():
++    """The name and a string argument reach a client while the XML block is
++    still open: the name is announced with the value's first text, and the rest
++    follows the text and the closing lines."""
++    parser = FunctionCallParser(TOOLS, "qwen4")
++
++    _, calls = parser.parse_stream_chunk("<tool_call>\n<function=write_file>\n")
++    assert calls == []
++
++    _, calls = parser.parse_stream_chunk("<parameter=path>\n")
++    assert calls == []
++
++    _, calls = parser.parse_stream_chunk("src/")
++    assert [(call.tool_index, call.name, call.parameters) for call in calls] == [
++        (0, "write_file", ""),
++        (0, None, '{"path": "src/'),
++    ]
++
++    _, calls = parser.parse_stream_chunk("\n</parameter>\n</function>\n</tool_call>")
++    assert [(call.name, call.parameters) for call in calls] == [
++        (None, '"'),
++        (None, "}"),
++    ]
++    assert parser.detector.streamed_args_for_tool == ['{"path": "src/"}']
++
++
++def test_partial_parameter_close_is_not_streamed_as_string_content():
++    """A closing marker split across chunks does not enter the value prefix."""
++    parser = FunctionCallParser(TOOLS, "qwen4")
++    text = _call("write_file", path="src/")
++    seen = []
++    for char in text:
++        _, calls = parser.parse_stream_chunk(char)
++        seen.extend(calls)
++
++    assert json.loads("".join(call.parameters for call in seen)) == {"path": "src/"}
++
++
++def test_a_length_cut_after_a_parameter_close_keeps_the_call_name():
++    """A parameter that closed when the output hit its limit is announced:
++    the client keeps the call's name and the start of its arguments."""
++    parser = FunctionCallParser(TOOLS, "qwen4")
++    text = _call("write_file", path="src/")
++    cut = text.index("</parameter>\n") + len("</parameter>\n")
++    _, calls = parser.parse_stream_chunk(text[:cut])
++    _, tail = parser.parse_stream_end()
++    seen = [*calls, *tail]
++
++    assert [(call.tool_index, call.name, call.parameters) for call in seen] == [
++        (0, "write_file", ""),
++        (0, None, '{"path": "src/"'),
++    ]
++    assert parser.detector.incomplete_tool_call_indices == {0}
++    assert _dropped(parser) == INCOMPLETE
++
++
++def test_repaired_parameter_boundary_is_not_streamed_as_string_content():
++    """A required parameter marker inside a value follows the repair reader."""
++    text = (
++        "<tool_call>\n<function=run>\n<parameter=code>\nhello\n"
++        "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
++    )
++    expected = ("", [("run", {"code": "hello", "days": 3})], None)
++    assert _non_stream(text, [_RUN_TOOL]) == expected
++    assert _stream(text, list(range(1, len(text))), [_RUN_TOOL]) == expected
++
++
++def test_a_dropped_call_does_not_shift_the_next_call_back():
++    """A block the client never saw does not consume an index: the next call is
++    announced under the next index and its arguments line up with it."""
++    malformed = (
++        "<tool_call>\n<function=write_file>\nnot a parameter\n</function>\n</tool_call>"
++    )
++    text = (
++        _call("write_file", path="first") + malformed + _call("write_file", path="last")
++    )
++    parser = FunctionCallParser(TOOLS, "qwen4")
++    _, calls = parser.parse_stream_chunk(text)
++    parser.parse_stream_end()
++
++    assert [call.tool_index for call in calls if call.name] == [0, 1]
++    assert parser.detector.prev_tool_call_arr == [
++        {"name": "write_file", "arguments": {"path": "first"}},
++        {"name": "write_file", "arguments": {"path": "last"}},
++    ]
++    assert parser.detector.incomplete_tool_call_indices == set()
++    assert parser.detector.streamed_args_for_tool == [
++        '{"path": "first"}',
++        '{"path": "last"}',
++    ]
++    assert _dropped(parser) == MALFORMED
++
++
++def test_an_announced_dropped_call_keeps_its_index():
++    """A call the client saw announced keeps its index when it is dropped and is
++    reported as incomplete; the next call is announced after it."""
++    malformed = (
++        "<tool_call>\n<function=write_file>\n<parameter=path>\nabc\n</parameter>\n"
++        "junk\n</function>\n</tool_call>"
++    )
++    text = (
++        _call("write_file", path="first") + malformed + _call("write_file", path="last")
++    )
++    parser = FunctionCallParser(TOOLS, "qwen4")
++    _, calls = parser.parse_stream_chunk(text)
++    parser.parse_stream_end()
++
++    assert [call.tool_index for call in calls if call.name] == [0, 1, 2]
++    assert parser.detector.incomplete_tool_call_indices == {1}
++    assert parser.detector.prev_tool_call_arr == [
++        {"name": "write_file", "arguments": {"path": "first"}},
++        {},
++        {"name": "write_file", "arguments": {"path": "last"}},
++    ]
++    assert parser.detector.streamed_args_for_tool == [
++        '{"path": "first"}',
++        '{"path": "abc"',
++        '{"path": "last"}',
++    ]
++    assert _dropped(parser) == MALFORMED
++
++
++def test_partial_call_terminator_is_not_streamed_as_argument_text():
++    """A value that ends where the closing tag begins does not stream the tag
++    prefix: the arguments a client sees are always a prefix of the call."""
++    parser = FunctionCallParser(TOOLS, "qwen4")
++    head = (
++        "<tool_call>\n<function=write_file>\n<parameter=path>\n"
++        "src/\n</parameter>\n<parameter=content>\nabc</fun"
++    )
++    seen = []
++    for chunk in (head, "ction>\n</tool_call>"):
++        _, calls = parser.parse_stream_chunk(chunk)
++        seen.extend(calls)
++
++    parameters = "".join(call.parameters for call in seen)
++    assert "</fun" not in parameters
++    assert _arguments(parameters) == {"path": "src/", "content": "abc"}
++    assert _dropped(parser) is None
++
++
++def test_a_union_typed_value_is_not_streamed_open():
++    """A value whose schema admits more than a string is released only once its
++    closing line fixes its reading: streaming it as a string first would not be
++    a prefix of the value the call completes with."""
++    tool = _tool("f", {"int_or_str": {"type": ["integer", "string"]}})
++    parser = FunctionCallParser([tool], "qwen4")
++
++    _, calls = parser.parse_stream_chunk(
++        "<tool_call>\n<function=f>\n<parameter=int_or_str>\n"
++    )
++    assert calls == []
++    _, calls = parser.parse_stream_chunk("4")
++    assert calls == []
++
++    _, calls = parser.parse_stream_chunk("2\n</parameter>\n</function>\n</tool_call>")
++    assert [(call.name, call.parameters) for call in calls] == [
++        ("f", ""),
++        (None, '{"int_or_str": 42'),
++        (None, "}"),
++    ]
++    assert parser.detector.streamed_args_for_tool == ['{"int_or_str": 42}']
++
++
++def test_a_repeated_parameter_keeps_its_first_value():
++    """A parameter written twice is read once, and the first value wins; the
++    stream stops at the repeat, so what a client has already received stays a
++    prefix of the call it completes with."""
++    text = (
++        "<tool_call>\n<function=write_file>\n"
++        "<parameter=path>\nfirst\n</parameter>\n"
++        "<parameter=path>\nsecond\n</parameter>\n"
++        "</function>\n</tool_call>"
++    )
++    expected = ("", [("write_file", {"path": "first"})], None)
++    assert _non_stream(text) == expected
++    assert _stream(text, list(range(1, len(text)))) == expected
+ 
+ 
+ def _strict(tools: list[Tool], strict: bool = True) -> list[Tool]:
+@@ -1448,4 +1714,18 @@ def test_auto_tool_choice_without_strict_tools_installs_no_grammar():
+ 
+ 
+ if __name__ == "__main__":
+-    sys.exit(pytest.main([__file__]))
++    parser = argparse.ArgumentParser()
++    parser.add_argument("tests", nargs="*")
++    parser.add_argument("-f", "--failfast", action="store_true")
++    options = parser.parse_args()
++
++    def node_id(name: str) -> str:
++        # Dotted selectors name nested tests, but parameter text after "[" is literal.
++        path, sep, params = name.partition("[")
++        return path.replace(".", "::") + sep + params
++
++    targets = [f"{__file__}::{node_id(name)}" for name in options.tests]
++    pytest_args = targets or [__file__]
++    if options.failfast:
++        pytest_args.append("-x")
++    sys.exit(pytest.main(pytest_args))

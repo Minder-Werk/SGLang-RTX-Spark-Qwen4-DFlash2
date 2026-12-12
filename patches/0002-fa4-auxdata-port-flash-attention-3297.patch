@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SGLang demo packaging <noreply@invalid>
+Date: Sat, 12 Dec 2026 17:40:57 +0100
+Subject: [PATCH 2/2] FA4 AuxData: port flash-attention#3297 to SGLang's
+ vendored FA4
+
+Port of Dao-AILab/flash-attention#3297 (head 768b1b6d) to SGLang's vendored
+FA4 copy (sglang/kernels/ops/attention/{fa4_sm120,flash_attn/cute}),
+produced by scripts/port-flash-attention-3297.py. Pass None instead of an
+empty AuxData to the JIT entry points; also fixes the two cached-plan calls
+in fa4_sm120/runtime.py. Source hunks are identical to the upstream
+submission sgl-project/sglang#57392 (which additionally adds a test).
+---
+ .../kernels/ops/attention/fa4_sm120/flash_fwd.py     |  4 +++-
+ .../kernels/ops/attention/fa4_sm120/runtime.py       |  6 ++----
+ .../ops/attention/flash_attn/cute/flash_fwd.py       |  4 +++-
+ .../ops/attention/flash_attn/cute/flash_fwd_sm100.py |  4 +++-
+ .../ops/attention/flash_attn/cute/flash_fwd_sm90.py  |  4 +++-
+ .../ops/attention/flash_attn/cute/interface.py       |  6 +++---
+ .../flash_attn/cute/sm100_hd256_2cta_fmha_forward.py |  4 +++-
+ .../kernels/ops/attention/flash_attn/cute/utils.py   | 12 ++++++++++++
+ 8 files changed, 32 insertions(+), 12 deletions(-)
+
+diff --git a/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py b/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py
+index 79e7387d9d36b0d35b90e6ca6679e70489b0690b..db1c3a5711c116b0685fb007430c471d5eeaf76b 100644
+--- a/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py
++++ b/python/sglang/kernels/ops/attention/fa4_sm120/flash_fwd.py
+@@ -1083,11 +1083,13 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
+         window_size_right: Int32 | int | None = None,
+         learnable_sink: Optional[cute.Tensor] = None,
+         blocksparse_tensors: Optional[BlockSparseTensors] = None,
+-        aux_data: AuxData = AuxData(),
++        aux_data: Optional[AuxData] = None,
+         mBias: Optional[cute.Tensor] = None,
+         launch_split_combine_early: Int32 = Int32(0),
+         stream: cuda.CUstream = None,
+     ):
++        if cutlass.const_expr(aux_data is None):
++            aux_data = AuxData()
+         assert blocksparse_tensors is None, "Block sparsity is not supported on SM120"
+         assert (mBias is not None) == self.has_bias
+         assert mPageTable is None or self.paged_kv, (
+diff --git a/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py b/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py
+index 69a01821cc0bd94e14f379fe4bcae697a3add555..64eb50108b24f1ff144b3555f5faccdc93454b27 100644
+--- a/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py
++++ b/python/sglang/kernels/ops/attention/fa4_sm120/runtime.py
+@@ -33,12 +33,10 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
+     visible_decode_seqlen_k,
+ )
+ from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
+-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+ 
+ _LAUNCH_PLAN_CAPACITY = 4096
+ _WORKSPACE_CAPACITY = 64
+ _WORKSPACE_VIEW_CAPACITY = 512
+-_EMPTY_AUX_DATA = AuxData(None, None)
+ _DECODE_REFERENCE_CORE_GHZ = 2.4
+ _DECODE_POWER_OF_TWO_SPLITS = (1, 2, 4, 8, 16, 32, 64, 128)
+ 
+@@ -1155,7 +1153,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
+             window_size_right,
+             learnable_sink,
+             None,
+-            _EMPTY_AUX_DATA,
++            None,  # aux_data: None, not an empty AuxData (flash-attention#3297)
+             None,
+             0,
+         )
+@@ -1457,7 +1455,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
+             window_size_right,
+             learnable_sink,
+             None,
+-            _EMPTY_AUX_DATA,
++            None,  # aux_data: None, not an empty AuxData (flash-attention#3297)
+             None,
+             0,
+         )
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py
+index 3b608f44dab0b2ebb26e055b62feed32028f131a..2505aa6e9bfee751d1a30fed952d8e369cb3c193 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd.py
+@@ -845,7 +845,7 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
+         window_size_right: Optional[Int32] = None,
+         learnable_sink: Optional[cute.Tensor] = None,
+         blocksparse_tensors: Optional[BlockSparseTensors] = None,
+-        aux_data: AuxData = AuxData(),
++        aux_data: Optional[AuxData] = None,
+         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+         stream: cuda.CUstream = None,
+     ):
+@@ -854,6 +854,8 @@ class FlashAttentionForwardSm80(FlashAttentionForwardBase):
+         mQ/mK/mV/mO has same data types(supports fp16 and bf16) and same layout:
+         (batch_size, seqlen_q, num_head, head_dim):(_, _, _, 1)
+         """
++        if cutlass.const_expr(aux_data is None):
++            aux_data = AuxData()
+         assert learnable_sink is None, "Learnable sink is not supported in this kernel"
+         self._check_type(
+             *(
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm100.py b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm100.py
+index 59a1ac2854380a52838dc75e2b1e92e3e8f03d8d..521917222727f6ef39e4a73794f2ad42f2cc1b09 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm100.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm100.py
+@@ -711,7 +711,7 @@ class FlashAttentionForwardSm100:
+         learnable_sink: Optional[cute.Tensor] = None,
+         descale_tensors: Optional[DescaleTensors] = None,
+         blocksparse_tensors: Optional[BlockSparseTensors] = None,
+-        aux_data: AuxData = AuxData(),
++        aux_data: Optional[AuxData] = None,
+         mBias: Optional[
+             cute.Tensor
+         ] = None,  # (b, s_q, h, rel_extent_padded) or (total_q, h, rel_extent_padded)
+@@ -736,6 +736,8 @@ class FlashAttentionForwardSm100:
+         5. Grid and work scheduling computation
+         6. Kernel launch with appropriate parameters
+         """
++        if cutlass.const_expr(aux_data is None):
++            aux_data = AuxData()
+         # setup static attributes before smem/grid/tma computation
+         self.q_dtype = mQ.element_type
+         self.k_dtype = mK.element_type
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py
+index c77ee94fdfa1ca67ed7c408dfd30040eada14516..db20c0e645f71deb59486844c55c0501673aab0b 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py
+@@ -294,7 +294,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
+         # DescaleTensors of (b, h_k) fp32 q/k/v descales, any may be None; FP8-KV only.
+         descale_tensors=None,
+         blocksparse_tensors: Optional[BlockSparseTensors] = None,
+-        aux_data: AuxData = AuxData(),
++        aux_data: Optional[AuxData] = None,
+         mBias: Optional[
+             cute.Tensor
+         ] = None,  # (b, s_q, h, rel_extent_padded) or (total_q, h, rel_extent_padded)
+@@ -307,6 +307,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
+         (batch_size, seqlen_q, num_head, head_dim):(_, _, _, 1)
+         The FP8-KV dequant path instead takes fp16/bf16 Q and O with fp8 e4m3 K/V.
+         """
++        if cutlass.const_expr(aux_data is None):
++            aux_data = AuxData()
+ 
+         if const_expr(self.fp8_kv_dequant):
+             self._check_fp8_kv_types(mQ, mK, mV, mO, blocksparse_tensors)
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py b/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+index 4cb81fb7c232baf0d8a556dfa0102a7f72533293..c66cb4296687e142d9cad096483c30436b568bb1 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/interface.py
+@@ -70,7 +70,7 @@ from sglang.kernels.ops.attention.flash_attn.cute.shearing_bias import ShearingB
+ from sglang.kernels.ops.attention.flash_attn.cute.sm100_hd256_2cta_fmha_forward import (
+     BlackwellFusedMultiHeadAttentionForward,
+ )
+-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
++from sglang.kernels.ops.attention.flash_attn.cute.utils import make_aux_data
+ 
+ 
+ def _parse_arch_str(arch_str):
+@@ -1745,7 +1745,7 @@ def _flash_attn_fwd(
+             compile_args.extend(
+                 [
+                     sparse_tensors,
+-                    AuxData(cute_aux_tensors, aux_scalars),
++                    make_aux_data(cute_aux_tensors, aux_scalars),
+                 ]
+             )
+             if arch // 10 in [9, 10, 11] or arch_forward_host is not None:
+@@ -1854,7 +1854,7 @@ def _flash_attn_fwd(
+                         if normalized_block_sparse_tensors is not None
+                         else None
+                     ),
+-                    AuxData(aux_tensors, aux_scalars),
++                    make_aux_data(aux_tensors, aux_scalars),
+                 ]
+             )
+             if arch // 10 in [9, 10, 11] or arch_forward_host is not None:
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/sm100_hd256_2cta_fmha_forward.py b/python/sglang/kernels/ops/attention/flash_attn/cute/sm100_hd256_2cta_fmha_forward.py
+index f5adbd6740b6cc2728a4a97283abd141e920c55b..92ff4fa334943f1c6ebe80e60c65543b1edd9957 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/sm100_hd256_2cta_fmha_forward.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/sm100_hd256_2cta_fmha_forward.py
+@@ -216,10 +216,12 @@ class BlackwellFusedMultiHeadAttentionForward:
+         learnable_sink: Optional[cute.Tensor] = None,
+         descale_tensors: Optional[DescaleTensors] = None,
+         blocksparse_tensors: Optional[cute.Tensor] = None,
+-        aux_data: AuxData = AuxData(),
++        aux_data: Optional[AuxData] = None,
+         mBias: Optional[cute.Tensor] = None,
+         stream: cuda.CUstream = None,
+     ):
++        if cutlass.const_expr(aux_data is None):
++            aux_data = AuxData()
+         assert mBias is None, "SM100 forward with head_dim=256 does not support bias"
+         # Keep parity with FlashAttentionForwardSm100.__call__ interface.
+         # (TODO@wangsiyu) Implement these features.
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/utils.py b/python/sglang/kernels/ops/attention/flash_attn/cute/utils.py
+index 6683b29bdf68994aed1c8265c5135f18c487ae03..b93d8d722508736d49bffafccd13d35b7b06f157 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/utils.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/utils.py
+@@ -23,6 +23,18 @@ class AuxData(NamedTuple):
+     scalars: tuple | None = None
+ 
+ 
++def make_aux_data(tensors: tuple | list | None, scalars: tuple | None) -> Optional[AuxData]:
++    """AuxData for a kernel entry point, or None when there is nothing to pass.
++
++    An empty AuxData flattens to no JIT arguments, which the CuTe DSL warns
++    cannot be converted to a JitArgument. None is a compile-time constant, and
++    the entry points substitute AuxData() for it.
++    """
++    if tensors is None and scalars is None:
++        return None
++    return AuxData(tensors, scalars)
++
++
+ # Obtained from sollya:
+ # fpminimax(exp(x * log(2.0)), 1, [|1,24...|],[0;1],relative);
+ POLY_EX2 = {
