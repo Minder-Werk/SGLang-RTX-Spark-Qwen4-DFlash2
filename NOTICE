@@ -21,5 +21,11 @@ This repository packages a reproducible SGLang bring-up demo for NVIDIA RTX Spar
    NOT redistributed here. Operators must comply with Hugging Face / model-card
    terms separately.
 
+5. The Python packages in manifest/sglang-env.lock.txt are downloaded from PyPI
+   during installation and are NOT redistributed here. Each keeps its own license.
+   meteorjson 3.13.0 is MPL-2.0 AND (Apache-2.0 OR MIT), the same terms as orjson,
+   which it replaces; meteorjson-orjson 0.1.0 is MPL-2.0. If you pass on a built
+   image, you distribute these packages and must follow their license terms.
+
 Copyright (c) 2026 Minder Werk. AGPL-3.0-only applies to original packaging unless
 a file states otherwise.

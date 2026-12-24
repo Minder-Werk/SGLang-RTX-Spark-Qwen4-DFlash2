@@ -42,6 +42,21 @@ The image clones `sgl-project/sglang` at the pinned base, installs `manifest/sgl
 
 > **Before `docker compose up`:** download the weights listed in [manifest/models.md](manifest/models.md) into the directory pointed at by `MODEL_HOST_DIR` — the container runs fully offline and will fail to start without them. The first `docker compose build` clones the pinned SGLang tree and installs the full pip lock, so expect it to take a while on first run.
 
+## Security: replace `orjson` in existing installs
+
+The lock in earlier versions of this repository installs `orjson 3.13.0`. That is the latest release and it has [unpatched vulnerabilities](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/), one of them rated critical ([CVE-2026-120506](https://github.com/advisories/GHSA-x24x-6cph-g679)). SGLang uses it to read requests and write responses. The lock now has `meteorjson`, a maintained fork that SGLang [also switched to](https://github.com/sgl-project/sglang/pull/57401).
+
+- **Docker:** pull this repository, then run `docker compose build` and `docker compose up -d`. This replaces the container; a plain `docker compose restart` would keep the old one, with `orjson` in it.
+- **venv:** stop the server, run the commands below in the venv, and start it again.
+
+```bash
+pip uninstall -y orjson
+pip install --no-deps meteorjson==3.13.0 meteorjson-orjson==0.1.0
+python -c "import orjson; print(orjson.__name__)"   # must print: meteorjson
+```
+
+`pip check` then still reports that `sglang` requires `orjson`. That is expected: the pinned SGLang version names the old package, and `meteorjson-orjson` redirects its imports. The fork is maintained until 31 May 2027.
+
 ## Patch series
 
 | Patch | Upstream | Purpose |

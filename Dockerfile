@@ -53,7 +53,8 @@ RUN python3.12 -m venv /opt/venv \
 
 # Editable install from CLEAN base so vcs-versioning keeps ga790f5cd1, then apply patches
 ENV SGLANG_BUILD_RUST_EXTS=none
-RUN /opt/venv/bin/pip install -e /opt/sglang/python \
+# --no-deps: the pinned SGLang names orjson, which the lock replaces with meteorjson
+RUN /opt/venv/bin/pip install --no-deps -e /opt/sglang/python \
     && /opt/demo/scripts/apply-patches.sh /opt/sglang
 
 ENV PATH=/opt/venv/bin:$PATH \
