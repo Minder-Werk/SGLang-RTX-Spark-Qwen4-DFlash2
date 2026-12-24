@@ -62,7 +62,7 @@ See [Dockerfile](../Dockerfile) / [docker-compose.yml](../docker-compose.yml). I
 
 1. Clone `sgl-project/sglang` at the commit in [manifest/BASE.md](../manifest/BASE.md).
 2. Create a Python 3.12 venv; `pip install -r manifest/sglang-env.lock.txt` (skip the lock’s editable `sglang` VCS line if you install from the local clone).
-3. `pip install -e <sglang>/python` from the **clean** base, then `bash scripts/apply-patches.sh <sglang>`.
+3. `pip install --no-deps -e <sglang>/python` from the **clean** base (with dependencies, pip would install the vulnerable `orjson` again), then `bash scripts/apply-patches.sh <sglang>`.
 4. Serve with flags from [profiles/spark-qwen4.env.example](../profiles/spark-qwen4.env.example).
 
 ## Verify you’re on the right architecture
